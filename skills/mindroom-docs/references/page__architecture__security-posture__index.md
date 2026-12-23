@@ -47,10 +47,10 @@ Counts report only the visible results returned.
 `thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
 It does not copy thread tags to the destination.
 Tags stay on the source thread, where resolving it ends any active snooze.
-Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms and both rooms verified as unencrypted.
-The bot’s membership and ability to decrypt an event do not establish that the requester or the output audience has the historical keys.
-Agent reads and writes still require the requester and output audience to be able to read both roots and any markers used to verify the link.
+Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms.
+Agent reads and writes verify that both roots and the markers used as evidence fall within the requester’s and output audience’s Matrix history visibility, not that those users have the historical encryption keys.
 V2 link markers record the opposite room ID and thread root ID in room history without copying message text.
+A link from an encrypted room to an unencrypted room stores the encrypted room’s ID and thread root ID in the clear in the unencrypted room.
 Unlink markers carry no peer selectors, and MindRoom mirrors them only where the audience could read the original marker.
 Contact rooms are excluded.
 
@@ -346,7 +346,7 @@ Its scripts run in a dedicated worker when a worker backend is configured, and n
 Without a worker backend they run as a child process of the primary, as the primary's operating-system user, only on Linux and only when `defaults.allow_shell_without_worker` is `true` or the sandbox mode is local; that is the operator's existing statement that code may run there ([Workflows](https://docs.mindroom.chat/tools/workflows/#where-the-script-runs)).
 Scheduled `script_check` triggers (`triggers_write(action="watch_script", ...)`) keep `triggers` at `executes_code=False` so `triggers`-only agents never gain code execution or workspace write authority.
 Authoring a `script_check` trigger requires `triggers.enabled`, `reactive_enabled`, and `script_check_enabled`, an agent configured with `triggers` plus `script` or `workflow`, a direct-agent Matrix turn (refusing team-transport authoring, unattended automation including router-relayed scheduled turns tracked via `com.mindroom.automation_origin`, event-source watch turns, tool-filtered turns, tool-restricted personas, detached or background-script/workflow contexts, and non-Matrix turns), and a supported runtime.
-Only CPython checks require the same process placement as `workflow`; `auto` preserves a dedicated worker when configured, while Monty does not need CPython placement and exposes no direct host file, network, or process access to guest code.
+Only CPython checks require the same process placement as `workflow`; Monty exposes no direct host file, network, or process access to guest code.
 An `update` with `source` or `path` replaces a script check's code only from a human turn with its executing agent in its source room.
 `watch_script` and code-bearing `update` calls are judged under `script_write` approval rules and cannot receive timed approval grants; metadata-only updates do not inherit those rules.
 Each tick uses the runtime saved at authoring, without mid-tick fallback, and rechecks policy, applicable process placement, executing-agent capability, live owner membership in the source room, and owner reply authority.

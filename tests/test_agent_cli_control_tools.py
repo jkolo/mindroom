@@ -237,7 +237,7 @@ async def test_control_stops_batch_and_settles_admitted_work(tmp_path, raises) -
     assert second["status"] == "cancelled"
     assert "continuation" in second["outcome"].lower()
     assert second["parent_bash_call_id"] == "bash-0"
-    decision = continuation_decision_from_tools(owner.control_calls, original_prompt="task", continuation_count=0)
+    decision = continuation_decision_from_tools(owner.control_calls, continuation_count=0)
     assert (None if decision.continuation is None else decision.continuation.model_name) == (None if raises else "next")
     await owner.close()
 
@@ -785,7 +785,7 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
                 assert [entry.toolkit_name for entry in result.tool_trace] == ["delegate", "report", "report"]
                 assert all(entry.parent_bash_call_id == "bash-parent" for entry in result.tool_trace)
             else:
-                assert isinstance(result, cli_approval_recovery.CliFollowUpTurn)
+                assert isinstance(result, cli_approval_recovery.ApprovalTurn)
                 trace = result.presentation.tool_trace
                 assert len(trace) == 2
                 assert all(entry.type == "tool_call_completed" for entry in trace)
@@ -795,7 +795,7 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
                 assert trace[1].result_preview is not None
                 assert "report written" in trace[1].result_preview
                 assert "⏳" not in result.presentation.final_text()
-                assert "child done" in result.ctx.transient_enrichment_items[0].text
+                assert "child done" in result.ctx.runtime_context_messages[0].get_content_string()
         else:
 
             async def run_window():
@@ -850,7 +850,9 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
                 assert child_trace[0].tool_call_id == approval_ids[0]
                 assert "⏳" not in text
         assert report.written == (["written"] if mode in {"live", "recover", "recover_again", "control"} else [])
-    assert len(child_ids) == 1
+    assert len(child_ids) == (1 if mode == "cancel" else 2)
+    if mode != "cancel":
+        assert child_ids[1] == child_ids[0]
     assert catalog.record is not None
     state_metadata = catalog.record.metadata
     if mode in {"recover", "recover_again"}:
@@ -873,10 +875,23 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize(
-    "change",
-    ["unchanged", "catalog_reload", "parent_placement", "child_placement", "nested_placement"],
+    ("change", "approved"),
+    [
+        ("unchanged", True),
+        ("catalog_reload", True),
+        ("parent_placement", True),
+        ("child_placement", True),
+        ("nested_placement", True),
+        ("child_placement", False),
+        ("nested_placement", False),
+    ],
 )
-async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_path, monkeypatch, change) -> None:
+async def test_live_child_pause_settles_when_approval_redispatch_is_refused(
+    tmp_path,
+    monkeypatch,
+    change,
+    approved,
+) -> None:
     """A refusal closes the hidden child wait; only a stale parent catalog stops the old Bash."""
     paths = replace(
         _runtime_paths(tmp_path),
@@ -916,7 +931,7 @@ async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_
             else:
                 changed_agent = "helper" if change == "parent_placement" else child_agent
                 current.agents[changed_agent].thread_workers = False
-        decisions = answered_calls([tool.tool_call_id for tool in paused.tools], approved=True)
+        decisions = answered_calls([tool.tool_call_id for tool in paused.tools], approved=approved, reason="No thanks")
         return tuple(apply_exact_approval_decisions(paused.requirements, decisions))
 
     async def run_shell_command(args: str, tail: int = 100) -> str:
@@ -1020,6 +1035,8 @@ async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_
         ("write_report", refused),
         ("run_subagent", refused),
     ]
+
+    assert approved or closed[0].result == "No thanks"
 
 
 @pytest.mark.asyncio
