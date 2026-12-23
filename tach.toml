@@ -1628,6 +1628,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.ai",
+    "mindroom.matrix_rtc.call_tools",
     "mindroom.tool_jobs.runtime",
     "mindroom.loop_hooks",
     "mindroom.response_lifecycle",
@@ -9503,6 +9504,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix_rtc.call_tools"
 depends_on = [
+    "mindroom.ai_runtime",
+    "mindroom.matrix_rtc.follow_up",
     "mindroom.matrix_rtc.screen_share",
     "mindroom.desktop.client",
     "mindroom.matrix_rtc.live_control",
@@ -9615,6 +9618,15 @@ depends_on = [
 visibility = [
     "mindroom.matrix_rtc.audio_process",
     "mindroom.matrix_rtc.call_manager",
+    "mindroom.matrix_rtc.call_tools",
+]
+
+[[modules]]
+path = "mindroom.matrix_rtc.follow_up"
+depends_on = [
+    "mindroom.mid_turn",
+]
+visibility = [
     "mindroom.matrix_rtc.call_tools",
 ]
 
@@ -17670,6 +17682,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.ai_runtime",
+    "mindroom.matrix_rtc.follow_up",
     "mindroom.mid_turn_judgment",
     "mindroom.reply_turn.request",
     "mindroom.response_lifecycle",

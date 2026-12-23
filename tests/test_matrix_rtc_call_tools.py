@@ -84,7 +84,7 @@ from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.fakes.token_counter import fake_token_counter
 from tests.history_helpers import replay_settings
 from tests.runtime_fixture_helpers import (
@@ -3032,3 +3032,55 @@ async def test_only_the_prepared_delegate_can_advertise_or_receive_a_screen(
     assert source.call_count == (2 if supported else 1)
     assert tooling.close is not None
     await tooling.close()
+
+
+@pytest.mark.asyncio
+async def test_waiting_call_requests_steer_the_turns_before_them(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Turns end before they answer while a request waits, and the last one reads all their requests and work."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(runtime_paths, tools=["calculator"], include_default_tools=False, memory_backend="none")
+
+    async def next_request_arrives() -> None:
+        assert tooling.on_follow_up_waiting is not None
+        tooling.on_follow_up_waiting(True)
+        await asyncio.Event().wait()
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("calculate", "first-work", action="add", a=20, b=22)),
+            [Await(next_request_arrives)],
+            [Await(next_request_arrives)],
+            answer("The light is on, and the sum is 42."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+        enable_responder=True,
+    )
+    assert tooling.responder is not None
+    assert tooling.on_follow_up_waiting is not None
+
+    async with asyncio.timeout(10):
+        steered = await tooling.responder("Add 20 and 22", None)
+        # A third request still waits, so the second turn is steered from its start.
+        steered_at_start = await tooling.responder("Turn on the light", None)
+        tooling.on_follow_up_waiting(False)
+        answered = await tooling.responder("Close the curtains", None)
+
+    assert (steered.text, steered.superseded) == ("", True)
+    assert (steered_at_start.text, steered_at_start.superseded) == ("", True)
+    assert (answered.text, answered.superseded) == ("The light is on, and the sum is 42.", False)
+    replayed = model.requests[-1].messages
+    for request in ("Add 20 and 22", "Turn on the light", "Close the curtains"):
+        assert any(message.role == "user" and request in str(message.content) for message in replayed)
+    assert any(message.role == "tool" and "42" in str(message.content) for message in replayed)

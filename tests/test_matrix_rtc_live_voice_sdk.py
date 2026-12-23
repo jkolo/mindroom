@@ -189,6 +189,7 @@ async def test_buffered_ordinary_result_obeys_the_child_shutdown_boundary(  # no
                 "text": "Done.",
                 "tool_names": [],
                 "turn_id": None,
+                "superseded": False,
             }
             writer.write(encode_frame(result) + encode_frame({"type": "Close" if terminal else "ClearScreen"}))
             if terminal:

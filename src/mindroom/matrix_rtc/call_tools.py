@@ -37,6 +37,7 @@ from mindroom.ai_policy import (
     with_agent_ai_policy_scope,
     with_ai_policy_scope,
 )
+from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_approval_alias
 from mindroom.background_tasks import (
     drain_tasks,
@@ -66,6 +67,7 @@ from mindroom.llm.provider import Capabilities, ModelIdentity, TokenCounter
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import HelperUsage, MessageMetrics, ModelMetrics, RequestUsage, RunMetrics, VoiceDuration
 from mindroom.logging_config import get_logger
+from mindroom.matrix_rtc.follow_up import CallFollowUp
 from mindroom.matrix_rtc.live_control import live_control_turn
 from mindroom.matrix_rtc.live_desktop import delegated_desktop
 from mindroom.matrix_rtc.screen_share import (
@@ -386,6 +388,7 @@ class CallAgentTooling:
     get_system_prompt: Callable[[], Awaitable[str]] | None = None
     matrix_message_available: bool = False
     screen_available: Callable[[], bool | None] | None = None
+    on_follow_up_waiting: Callable[[bool], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -721,8 +724,10 @@ async def build_call_tools(
             instructions_room_id=resolved_instructions_room_id,
             extra_toolkits=(speaking_rate_toolkit,) if speaking_rate_toolkit is not None else (),
         )
+        follow_up = CallFollowUp()
         responder = functools.partial(
             _run_call_agent,
+            follow_up=follow_up,
             agent_name=agent_name,
             config=config,
             runtime_paths=runtime_paths,
@@ -747,6 +752,7 @@ async def build_call_tools(
             finalize_spoken_response=response_tracker.finalize if reconcile_spoken_response else None,
             close=response_tracker.wait_for_settlements,
             get_system_prompt=agent_cache.get_system_prompt,
+            on_follow_up_waiting=follow_up.set_waiting,
             screen_available=lambda: (
                 agent_cache.build[0].spec.model.capabilities.live_screen
                 if agent_cache.build is not None and agent_cache.active_model_name == requested_model_name
@@ -896,6 +902,7 @@ async def _run_call_agent(
     agent_cache: _CallAgentCache,
     active_model_name: str | None,
     authorize_operation: _CallAuthorizationGuard,
+    follow_up: CallFollowUp,
     reconcile_spoken_response: bool = True,
     instructions_room_id: str | None = None,
 ) -> CallAgentResponse:
@@ -904,24 +911,26 @@ async def _run_call_agent(
     async with authorize_operation() as authorized:
         if not authorized:
             return CallAgentResponse(text="")
-        return await _run_authorized_call_agent(
-            transcript,
-            on_tools_executed,
-            agent_name=agent_name,
-            config=config,
-            runtime_paths=runtime_paths,
-            context=context,
-            room_id=room_id,
-            instructions_room_id=instructions_room_id,
-            requester_id=requester_id,
-            session_id=session_id,
-            voice_enrichment_items=voice_enrichment_items,
-            handoff_note=handoff_note,
-            response_tracker=response_tracker,
-            agent_cache=agent_cache,
-            active_model_name=active_model_name,
-            reconcile_spoken_response=reconcile_spoken_response,
-        )
+        with queued_message_signal_context(follow_up) as notice:
+            response = await _run_authorized_call_agent(
+                transcript,
+                on_tools_executed,
+                agent_name=agent_name,
+                config=config,
+                runtime_paths=runtime_paths,
+                context=context,
+                room_id=room_id,
+                instructions_room_id=instructions_room_id,
+                requester_id=requester_id,
+                session_id=session_id,
+                voice_enrichment_items=voice_enrichment_items,
+                handoff_note=handoff_note,
+                response_tracker=response_tracker,
+                agent_cache=agent_cache,
+                active_model_name=active_model_name,
+                reconcile_spoken_response=reconcile_spoken_response,
+            )
+        return replace(response, superseded=notice.ended_for_follow_up)
 
 
 async def _bind_call_desktop(

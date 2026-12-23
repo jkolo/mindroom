@@ -6607,6 +6607,7 @@ Live answers from the agent's full rendered system prompt, including its context
 If the agent's prompt plus voice guidance exceeds about 16,000 tokens (a local estimate, not a provider limit), Live instead delegates substantive requests, including questions about identity and preferences, to the normal agent.
 Direct questions about a live view are an exception on native-video profiles: the speech model still answers them without delegating.
 Delegated turns keep their history while the call lasts, and each new call starts a fresh delegate session.
+Delegated turns run one at a time: a new spoken request stops the running turn after its current tool calls, and the next turn handles the new request first and then finishes the earlier work.
 For MatrixRTC calls, Live runs audio in a separate Python process, so a busy MindRoom process does not interrupt the call's audio; expect one extra process per active call, plus one idle process (about 130 MB) that MindRoom starts ahead of the next call so pickup stays fast.
 
 This example uses GPT-Live for speech and the `default` model for delegated turns, with a voice credential independent of the agent's model provider:

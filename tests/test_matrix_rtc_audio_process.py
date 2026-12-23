@@ -361,9 +361,15 @@ async def test_child_respond_round_trip() -> None:
                 "text": "sunny",
                 "tool_names": ["weather"],
                 "turn_id": "t1",
+                "superseded": True,
             },
         )
-        assert await answer == CallAgentResponse(text="sunny", tool_names=("weather",), turn_id="t1")
+        assert await answer == CallAgentResponse(
+            text="sunny",
+            tool_names=("weather",),
+            turn_id="t1",
+            superseded=True,
+        )
         failing = asyncio.create_task(options.respond("again?", None))
         request = await channel.recv()
         channel.send({"type": "RespondError", "req": request["req"], "message": "agent failed"})
@@ -397,7 +403,9 @@ async def test_child_callbacks_become_events() -> None:
         await options.record_usage(LiveVoiceUsage("sess", "gpt-live-1", 1.5, 12.0, finalized=False))
         options.on_session_error("x")
         options.on_session_terminated(True)
-        assert [await channel.recv() for _ in range(4)] == [
+        assert options.on_follow_up_waiting is not None
+        options.on_follow_up_waiting(True)
+        assert [await channel.recv() for _ in range(5)] == [
             {"type": "Turn", "speaker": "user", "text": "hi", "spoken_at": 12.5},
             {
                 "type": "Usage",
@@ -409,6 +417,7 @@ async def test_child_callbacks_become_events() -> None:
             },
             {"type": "SessionError", "message": "x"},
             {"type": "Terminated", "retryable": True},
+            {"type": "FollowUpWaiting", "waiting": True},
         ]
 
 
@@ -654,7 +663,7 @@ async def test_proxy_start_agent_resolves_instructions_in_main() -> None:
 async def test_proxy_respond_runs_in_main_with_tool_callback() -> None:
     """A child delegation runs the main-process respond with its tool callback and returns the answer."""
     main = _main_side()
-    main.responses["weather?"] = CallAgentResponse("sunny", tool_names=("weather",), turn_id="t1")
+    main.responses["weather?"] = CallAgentResponse("sunny", tool_names=("weather",), turn_id="t1", superseded=True)
     async with proxy_bridge() as (bridge, bridges, _children):
         await bridge.start_agent(main.options())
         child_options = bridges[0].options
@@ -690,6 +699,20 @@ async def test_proxy_respond_cancel_reaches_main_task() -> None:
         await asyncio.wait_for(main.respond_started.wait(), 5)
         delegation.cancel()
         await asyncio.wait_for(main.respond_cancelled.wait(), 5)
+
+
+@pytest.mark.asyncio
+async def test_proxy_waiting_follow_up_reaches_main() -> None:
+    """A request waiting in the child tells the main process to steer the running turn, and when it stops waiting."""
+    signals: list[bool] = []
+    async with proxy_bridge() as (bridge, bridges, _children):
+        await bridge.start_agent(replace(_main_side().options(), on_follow_up_waiting=signals.append))
+        child_options = bridges[0].options
+        assert child_options is not None
+        assert child_options.on_follow_up_waiting is not None
+        child_options.on_follow_up_waiting(True)
+        child_options.on_follow_up_waiting(False)
+        await _until(lambda: signals == [True, False])
 
 
 @pytest.mark.asyncio

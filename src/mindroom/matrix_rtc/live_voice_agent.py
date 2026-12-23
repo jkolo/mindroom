@@ -6,7 +6,7 @@ import asyncio
 import sys
 import time
 from collections import deque
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -27,7 +27,7 @@ from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.timing import elapsed_ms_since
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator
 
     from livekit import rtc
     from livekit.agents import Agent, ErrorEvent
@@ -47,6 +47,11 @@ __all__ = ["LiveVoiceBridge", "LiveVoiceSession"]
 logger = get_logger(__name__)
 _DELEGATION_ERROR = "Voice call error: the agent could not complete the delegated request. Please try again."
 _EMPTY_DELEGATION_RESPONSE = "No response is available from the agent for this request."
+_UNFINISHED_REQUEST = (
+    "Your previous turn stopped early so this request would not wait. Do this request first, then finish every earlier "
+    "request in this call that stopped early and is still unanswered, without repeating completed actions, unless the "
+    "caller changed or cancelled it. Answer all of them. "
+)
 _MISSED_FOLLOW_UP = "That follow-up wasn't run. Please ask again if you still want it."
 _CONTENT_CLOSE_RECOVERY_WINDOW_SECONDS = 5 * 60
 _CONTENT_CLOSE_FAST_REPEAT_SECONDS = 30
@@ -122,6 +127,8 @@ class _LiveDelegationRunner:
         self._native_speech_binding: str | None = None
         self._latest_ordinary_request: str | None = None
         self._utterance = 0
+        self._follow_ups = 0
+        self._superseded = False
         self._closed = False
         self._created_at: dict[str, float] = {}
         # Delegated commentary chunks as (delegation ID, chunk index, chunk count), first in
@@ -220,13 +227,36 @@ class _LiveDelegationRunner:
             new_pending = new_pending[len(previous_pending) :].strip()
         if new_pending and (not turns or turns[-1] != ("user", new_pending)):
             turns.append(("user", new_pending))
+        unfinished = _UNFINISHED_REQUEST if self._superseded else ""
         prompt = (
-            "Handle the current voice request using your normal instructions and tools. "
+            f"Handle the current voice request using your normal instructions and tools. {unfinished}"
             "The following is new conversation context since the previous delegation; "
             "earlier context is already in this call's history.\n\n"
             + "\n".join(f"{role}: {text}" for role, text in merge_spoken_turns(turns))
         )
         return prompt, pending or previous_pending
+
+    @asynccontextmanager
+    async def _turn(self, *, follow_up: bool) -> AsyncIterator[None]:
+        """Hold the one delegate turn; an ordinary request that waits for it steers the running one."""
+        # A turn bound to a live view acts on what that view showed, which no later turn can carry on.
+        waits = follow_up and self._lock.locked() and not any(bound for _, bound in self._tasks.values())
+        if waits:
+            self._count_follow_ups(1)
+        try:
+            await self._lock.acquire()
+        finally:
+            if waits:
+                self._count_follow_ups(-1)
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def _count_follow_ups(self, change: int) -> None:
+        self._follow_ups += change
+        if self._options.on_follow_up_waiting is not None:
+            self._options.on_follow_up_waiting(self._follow_ups > 0)
 
     def _admit_caller_request(self, identifier: str, caller: SettledCallerRequest, utterance: int) -> bool:
         source = self._options.caller_speech_source
@@ -252,7 +282,7 @@ class _LiveDelegationRunner:
     ) -> None:
         task = asyncio.current_task()
         assert task is not None
-        async with self._lock:
+        async with self._turn(follow_up=caller is None and not self._options.native_video):
             self._log_stage(identifier, "lock_acquired")
             if self._closed or task.cancelling():
                 return
@@ -273,10 +303,10 @@ class _LiveDelegationRunner:
                 self._log_stage(identifier, "response_done", response_chars=len(response.text))
                 if self._closed or task.cancelling():
                     return
-                self._append_commentary(
-                    identifier,
-                    list(_commentary_chunks(response.text or _EMPTY_DELEGATION_RESPONSE)),
-                )
+                self._superseded = response.superseded
+                # The next turn answers for a superseded one, so its silence is no failure to report.
+                text = response.text or ("" if response.superseded else _EMPTY_DELEGATION_RESPONSE)
+                self._append_commentary(identifier, list(_commentary_chunks(text)))
             except Exception as error:
                 logger.warning(
                     "call_live_delegation_failed",

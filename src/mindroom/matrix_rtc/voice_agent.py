@@ -404,6 +404,8 @@ class CallAgentResponse:
     text: str
     tool_names: tuple[str, ...] = ()
     turn_id: str | None = None
+    # The turn stopped early for the caller's next request, which carries on its work.
+    superseded: bool = False
 
 
 @dataclass(frozen=True)
@@ -516,6 +518,7 @@ class LiveVoiceAgentOptions:
     native_video: bool = False
     on_native_exposure: Callable[[str], None] | None = None
     caller_speech_source: Callable[[], tuple[str, str] | None] | None = None
+    on_follow_up_waiting: Callable[[bool], None] | None = None
 
 
 type CallVoiceAgentOptions = VoiceAgentOptions | CascadedVoiceAgentOptions | LiveVoiceAgentOptions

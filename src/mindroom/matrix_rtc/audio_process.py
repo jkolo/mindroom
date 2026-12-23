@@ -153,6 +153,17 @@ _warm_audio_process = _WarmAudioProcess()
 prewarm_call_audio_process = _warm_audio_process.prewarm
 
 
+def _notify(options: LiveVoiceAgentOptions, message: dict[str, Any]) -> None:
+    """Pass one conversation event from the child to its optional callback."""
+    kind = message["type"]
+    if kind == "Turn" and options.on_conversation_turn is not None:
+        options.on_conversation_turn(message["speaker"], message["text"], message["spoken_at"])
+    elif kind == "SessionError" and options.on_session_error is not None:
+        options.on_session_error(message["message"])
+    elif kind == "FollowUpWaiting" and options.on_follow_up_waiting is not None:
+        options.on_follow_up_waiting(message["waiting"])
+
+
 class ProcessLiveVoiceBridge:
     """One GPT-Live call whose media runs in a child process."""
 
@@ -510,10 +521,6 @@ class ProcessLiveVoiceBridge:
             self._report_termination(retryable=message["retryable"])
         elif options is None:
             return
-        elif kind == "Turn" and options.on_conversation_turn is not None:
-            options.on_conversation_turn(message["speaker"], message["text"], message["spoken_at"])
-        elif kind == "SessionError" and options.on_session_error is not None:
-            options.on_session_error(message["message"])
         elif kind == "Usage":
             usage = LiveVoiceUsage(
                 provider_session_id=message["provider_session_id"],
@@ -523,6 +530,8 @@ class ProcessLiveVoiceBridge:
                 finalized=message["finalized"],
             )
             self._usage_saves = asyncio.create_task(self._save_usage(usage, self._usage_saves))
+        else:
+            _notify(options, message)
 
     async def _respond(self, request: int, prompt: str, screen_frame: object, desktop: str | None) -> None:
         """Run one delegation in the main process and answer the child."""
@@ -565,6 +574,7 @@ class ProcessLiveVoiceBridge:
                         "text": response.text,
                         "tool_names": list(response.tool_names),
                         "turn_id": response.turn_id,
+                        "superseded": response.superseded,
                     },
                 )
         finally:

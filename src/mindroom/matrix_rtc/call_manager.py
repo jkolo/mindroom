@@ -2893,6 +2893,7 @@ class CallManager:
                 on_native_exposure=partial(logical_call.pin_screen, native=True) if native_video else None,
                 screen_available=tooling.screen_available,
                 on_screen_delegation=logical_call.pin_screen,
+                on_follow_up_waiting=tooling.on_follow_up_waiting,
                 record_usage=partial(
                     record_call_voice_usage,
                     config=self._config,

@@ -215,6 +215,7 @@ class _AudioChild:
             ),
             on_session_terminated=lambda retryable: self._send({"type": "Terminated", "retryable": retryable}),
             on_session_error=lambda error: self._send({"type": "SessionError", "message": error}),
+            on_follow_up_waiting=lambda waiting: self._send({"type": "FollowUpWaiting", "waiting": waiting}),
         )
 
     def _sample(self, share_id: str, captured: int, *, generation: int | None = None) -> None:
@@ -312,6 +313,7 @@ class _AudioChild:
                     text=message["text"],
                     tool_names=tuple(message["tool_names"]),
                     turn_id=message["turn_id"],
+                    superseded=message["superseded"],
                 ),
             )
         else:

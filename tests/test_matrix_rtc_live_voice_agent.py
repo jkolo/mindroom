@@ -157,6 +157,111 @@ async def test_live_serializes_responder_admission_and_cancels_queued_work() -> 
 
 
 @pytest.mark.asyncio
+async def test_live_waiting_request_steers_the_running_turn_and_carries_on_its_work() -> None:
+    """A request spoken during a long turn ends that turn early, and the next turn is told to finish its work."""
+    started = asyncio.Event()
+    waiting = asyncio.Event()
+    signals: list[bool] = []
+    prompts: list[str] = []
+
+    def on_follow_up_waiting(is_waiting: bool) -> None:
+        signals.append(is_waiting)
+        if is_waiting:
+            waiting.set()
+
+    async def respond(text: str, _on_tools: Callable[[list[str]], None] | None) -> CallAgentResponse:
+        prompts.append(text)
+        if len(prompts) == 1:
+            started.set()
+            await waiting.wait()
+            return CallAgentResponse("", superseded=True)
+        return CallAgentResponse("Both done.")
+
+    sink = CommentarySink()
+    runner = _LiveDelegationRunner(
+        _options(respond, on_follow_up_waiting=on_follow_up_waiting),
+        cast("GPTLiveSession", sink),
+    )
+    runner.submit(GPTLiveDelegation("one", "Research trains"), ChatContext.empty())
+    await started.wait()
+    assert signals == []
+    runner.submit(GPTLiveDelegation("two", "Turn on the light"), ChatContext.empty())
+    await asyncio.gather(*runner._tasks)
+    runner.submit(GPTLiveDelegation("three", "Thanks, and the weather?"), ChatContext.empty())
+    await asyncio.gather(*runner._tasks)
+
+    assert signals == [True, False]
+    assert ["stopped early" in prompt for prompt in prompts] == [False, True, False]
+    assert sink.results == [("Both done.", "two"), ("Both done.", "three")]
+    await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_unfinished_work_passes_through_every_waiting_request_and_a_failure() -> None:
+    """Steering continues until the last request runs, and a failed turn leaves the unfinished work to the next one."""
+    started = asyncio.Event()
+    waiting = asyncio.Event()
+    signals: list[bool] = []
+    prompts: list[str] = []
+
+    def on_follow_up_waiting(is_waiting: bool) -> None:
+        signals.append(is_waiting)
+        waiting.set()
+
+    async def respond(text: str, _on_tools: Callable[[list[str]], None] | None) -> CallAgentResponse:
+        prompts.append(text)
+        started.set()
+        await waiting.wait()
+        if len(prompts) == 3:
+            msg = "failed"
+            raise RuntimeError(msg)
+        return CallAgentResponse("", superseded=True) if signals[-1] else CallAgentResponse("All done.")
+
+    sink = CommentarySink()
+    runner = _LiveDelegationRunner(
+        _options(respond, on_follow_up_waiting=on_follow_up_waiting),
+        cast("GPTLiveSession", sink),
+    )
+    runner.submit(GPTLiveDelegation("one", "Research trains"), ChatContext.empty())
+    await started.wait()
+    runner.submit(GPTLiveDelegation("two", "Turn on the light"), ChatContext.empty())
+    runner.submit(GPTLiveDelegation("three", "Close the curtains"), ChatContext.empty())
+    await asyncio.gather(*runner._tasks)
+    runner.submit(GPTLiveDelegation("four", "Are you there?"), ChatContext.empty())
+    await asyncio.gather(*runner._tasks)
+
+    assert signals == [True, True, True, False]
+    assert ["stopped early" in prompt for prompt in prompts] == [False, True, True, True]
+    assert sink.results[-1] == ("All done.", "four")
+    assert not any(delegation_id in {"one", "two"} for _, delegation_id in sink.results)
+    await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_cancelled_waiting_request_stops_steering() -> None:
+    """A request dropped while it waits no longer asks the running turn to stop."""
+    started = asyncio.Event()
+    signals: list[bool] = []
+
+    async def respond(_text: str, _on_tools: Callable[[list[str]], None] | None) -> CallAgentResponse:
+        started.set()
+        await asyncio.Event().wait()
+        return CallAgentResponse("unreachable")
+
+    runner = _LiveDelegationRunner(
+        _options(respond, on_follow_up_waiting=signals.append),
+        cast("GPTLiveSession", CommentarySink()),
+    )
+    runner.submit(GPTLiveDelegation("one", "First"), ChatContext.empty())
+    await started.wait()
+    runner.submit(GPTLiveDelegation("two", "Second"), ChatContext.empty())
+    await asyncio.sleep(0)
+    await runner.aclose()
+
+    assert signals == [True, False]
+
+
+@pytest.mark.asyncio
 async def test_live_reconnect_discards_results_from_old_connection() -> None:
     """Even a responder swallowing cancellation cannot send an obsolete ID."""
     started = asyncio.Event()
