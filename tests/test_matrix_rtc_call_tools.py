@@ -3263,6 +3263,18 @@ async def test_a_live_call_reports_a_job_once_and_keeps_it_from_chat(
 
 
 @pytest.mark.asyncio
+async def test_a_live_call_s_turn_saves_no_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A restart finds no turn of a call to replay, also in a call whose tools can become jobs."""
+    save = AsyncMock(return_value="written")
+    monkeypatch.setattr("mindroom.history.run_checkpoint.save_run_checkpoint", save)
+    async with _slow_sum_call(tmp_path, monkeypatch, answer("The sum is 42.")) as call:
+        call.release.set()
+        assert call.tooling.responder is not None
+        assert (await call.tooling.responder("Add 20 and 22", None)).text == "The sum is 42."
+    save.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_chat_takes_over_a_job_the_call_left_running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Hanging up neither stops a job nor loses its result."""
     async with _slow_sum_call(tmp_path, monkeypatch) as call:
