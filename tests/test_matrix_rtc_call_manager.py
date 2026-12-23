@@ -4491,6 +4491,27 @@ async def test_live_call_instructions_and_delegate_include_origin_brief(
     await manager.shutdown()
 
 
+@pytest.mark.parametrize("native_video", [False, True])
+@pytest.mark.parametrize("oversized", [False, True])
+def test_live_voice_model_knows_whether_the_agent_can_show_its_browser(oversized: bool, native_video: bool) -> None:
+    """The voice model has no tools itself, so it must be told to pass on requests to see the agent's screen."""
+    prompt = "You are Helper. Caller-scoped background context for this agent.\n" * (2_000 if oversized else 1)
+    build = partial(
+        _build_live_instructions,
+        prompt,
+        agent_display_name="Helper",
+        counter=_VOICE,
+        native_video=native_video,
+    )
+    offer = "The agent can show the caller its browser"
+
+    text = build(agent_share=True)
+    assert ("full caller-bound instructions and context" in text) is oversized
+    assert offer in text
+    assert "You cannot see what the agent shows, so also delegate questions about it." in text
+    assert offer not in build()
+
+
 def test_live_instructions_include_origin_brief_within_limit() -> None:
     """The live brief fits between prompt and voice rules without exceeding the instruction limit."""
     text = _build_live_instructions(
@@ -8805,6 +8826,7 @@ async def test_manager_wires_profile_speed_custom_voice_and_speaking_rate_callba
             get_system_prompt=AsyncMock(return_value="Agent prompt.") if kwargs["enable_responder"] else None,
             execution_identity=_call_execution_identity_from_tool_kwargs(kwargs),
             responder=AsyncMock(return_value=CallAgentResponse("Done.")) if kwargs["enable_responder"] else None,
+            share_available=lambda: True,
             close=AsyncMock(),
         )
 
@@ -8846,6 +8868,7 @@ async def test_manager_wires_profile_speed_custom_voice_and_speaking_rate_callba
         assert options.voice == expected_voice
         live_instructions = await options.get_instructions()
         assert "delegate the speed change so it persists" in live_instructions
+        assert "The agent can show the caller its browser" in live_instructions
     else:
         assert isinstance(options, CascadedVoiceAgentOptions)
     await manager.shutdown()

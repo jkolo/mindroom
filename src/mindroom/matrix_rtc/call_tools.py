@@ -77,7 +77,7 @@ from mindroom.matrix_rtc.screen_share import (
     native_control_requested,
     verified_caller_turn,
 )
-from mindroom.matrix_rtc.share_tools import CallShare
+from mindroom.matrix_rtc.share_tools import START_SCREEN_SHARE, CallShare
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse
 from mindroom.message_target import MessageTarget
 from mindroom.providers.names import ROUTE_PROVIDERS
@@ -400,6 +400,8 @@ class CallAgentTooling:
     get_system_prompt: Callable[[], Awaitable[str]] | None = None
     matrix_message_available: bool = False
     screen_available: Callable[[], bool | None] | None = None
+    #: Whether the agent built for the prompt can show the caller its own screen share.
+    share_available: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -562,6 +564,13 @@ class _CallAgentCache:
             active_model_name=self.active_model_name,
             operation=render,
         )
+
+    def share_available(self) -> bool:
+        """Return whether the current build offers the screen share and a call does not refuse it."""
+        if self.build is None:
+            return False
+        build, refused = self.build
+        return START_SCREEN_SHARE in build.spec.functions and START_SCREEN_SHARE not in refused
 
     async def run[T](
         self,
@@ -771,6 +780,7 @@ async def build_call_tools(
                 if agent_cache.build is not None and agent_cache.active_model_name == requested_model_name
                 else None
             ),
+            share_available=agent_cache.share_available,
         )
 
     refresh_scheduler = context.orchestrator.knowledge_refresh_scheduler if context.orchestrator is not None else None

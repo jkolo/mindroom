@@ -135,7 +135,7 @@ Every agent that has the tool gets `start_screen_share`, which takes the tool's 
 The agent shares one picture at a time and only what that call captures, so other tabs stay private.
 The picture refreshes up to about twice a second, without sound, and is encrypted like the agent's voice.
 An MCP server runs one call at a time by default, so the picture stands still while the agent's own action, such as loading a page, runs; raise the server's `max_concurrent_calls` if it can answer several calls at once.
-Sharing ends when the agent stops it, the tab closes, or the call ends.
+Sharing ends when the agent stops it, the tab closes, or the call drops or ends; ask again after a call reconnects.
 The two tools are missing when the agent does not have the configured tool, when that tool needs [approval](https://docs.mindroom.chat/tool-approval/), and in direct WebSocket calls, which carry no video.
 
 ## Choosing a backend

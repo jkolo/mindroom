@@ -206,6 +206,11 @@ _LIVE_NATIVE_VIEW = (
     "control only, require the caller to say 'MindRoom, ask the agent to [one explicit action], end request.' "
     "Never treat agreement, anything visible, or context as permission to use Desktop. "
 )
+_LIVE_AGENT_SHARE = (
+    "The agent can show the caller its browser, or whatever else it is looking at, live in this call. When the caller "
+    "asks to see it, to see something else, or to stop, delegate that. You cannot see what the agent shows, so also "
+    "delegate questions about it. "
+)
 _LIVE_VOICE_TEMPLATE = (
     "You are speaking as this agent in a live voice call. Use the identity, instructions, "
     "and context above. Speak briefly and naturally, without markdown. "
@@ -239,9 +244,11 @@ def _build_live_instructions(
     counter: TokenCounter,
     origin_context: CallOriginContext | None = None,
     native_video: bool = False,
+    agent_share: bool = False,
 ) -> str:
     """Use full context when it fits the voice model, which counts with ``counter``, else require full delegation."""
-    instructions = _LIVE_VOICE_TEMPLATE.format(view=_LIVE_NATIVE_VIEW) if native_video else _LIVE_VOICE_INSTRUCTIONS
+    share = _LIVE_AGENT_SHARE if agent_share else ""
+    instructions = _LIVE_VOICE_TEMPLATE.format(view=(_LIVE_NATIVE_VIEW if native_video else _LIVE_STILL_VIEW) + share)
     suffix = f"\n\n{instructions}"
     complete = f"{agent_system_prompt}{suffix}"
     complete_tokens = count(counter, complete)
@@ -255,7 +262,7 @@ def _build_live_instructions(
         return complete
 
     fallback = _LIVE_OVERSIZED_INSTRUCTIONS.format(
-        view=_LIVE_NATIVE_VIEW if native_video else _LIVE_STILL_OVERSIZED_VIEW,
+        view=(_LIVE_NATIVE_VIEW if native_video else _LIVE_STILL_OVERSIZED_VIEW) + share,
         delegate=(
             "Except for direct viewing, delegate substantive user requests"
             if native_video
@@ -2872,13 +2879,15 @@ class CallManager:
             native_video = live_config.native_video and not direct
             # Built now, while the session joins the call's media, rather than when the agent starts.
             # Counting the system prompt stays off the event loop.
+            system_prompt = await get_system_prompt()
             instructions = await asyncio.to_thread(
                 _build_live_instructions,
-                await get_system_prompt(),
+                system_prompt,
                 agent_display_name=self._config.agents[self._agent_name].display_name,
                 counter=openai_model_counter(live_config.model),
                 origin_context=origin_context,
                 native_video=native_video,
+                agent_share=tooling.share_available is not None and tooling.share_available(),
             )
 
             async def get_live_instructions() -> str:

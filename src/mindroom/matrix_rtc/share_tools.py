@@ -30,7 +30,9 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.invocation import ToolCallContext, ToolMiddleware
 
-__all__ = ["CallShare", "ShowPicture"]
+__all__ = ["START_SCREEN_SHARE", "CallShare", "ShowPicture"]
+
+START_SCREEN_SHARE = "start_screen_share"
 
 #: Shows one picture in the call, or ends the share for None.
 type ShowPicture = Callable[[bytes | None], Coroutine[Any, Any, None]]
@@ -66,7 +68,7 @@ class CallShare:
             name="voice_call_screen_share",
             functions=(
                 ToolFunction(
-                    name="start_screen_share",
+                    name=START_SCREEN_SHARE,
                     description=(
                         f"Show the caller, live in this call, what {source.name} captures, with its arguments. "
                         "Use it when the caller wants to see or follow what you do there. It keeps updating while "

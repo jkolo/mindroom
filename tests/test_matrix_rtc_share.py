@@ -13,11 +13,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from PIL import Image as PILImage
 
-from mindroom.ai import TurnResult
+from mindroom.agents import create_agent
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.calls import CallsConfig
 from mindroom.llm.media import Image
-from mindroom.matrix_rtc import share_tools, share_track
+from mindroom.matrix_rtc import call_tools, share_tools, share_track
 from mindroom.matrix_rtc.call_tools import build_call_tools
 from mindroom.matrix_rtc.share_tools import CallShare
 from mindroom.matrix_rtc.share_track import _MAX_PICTURE_BYTES, ShareTrack, fit_picture
@@ -25,15 +25,17 @@ from mindroom.matrix_rtc.voice_agent import RealtimeVoiceBridge
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolFunction, ToolOutcome, ToolValue
 from tests import test_matrix_rtc_call_tools as tools
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
+    from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
     from mindroom.matrix_rtc.call_tools import CallAgentTooling
-    from mindroom.response_turn import ResponseTurnContext
     from mindroom.tool_system.invocation import ToolCall, ToolNext
 
 _CONTEXT = ToolCallContext(run_id="call:voice", session_id="call", user_id=tools.REQUESTER)
@@ -409,24 +411,55 @@ async def test_delegated_share_outlives_the_turn_that_started_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """In live and cascaded calls the picture stays live between the caller's requests."""
+    """In live and cascaded calls a real agent turn starts the share, and it stays live between requests."""
+    paths = test_runtime_paths(tmp_path)
+    config = tools._ollama_config(paths, include_default_tools=False, memory_backend="none")
+    config.calls = CallsConfig(screen_share_tool="browser_screenshot")
+    model = ScriptedModel(
+        [
+            calls(tool_call("start_screen_share", "show", tab_id="t1")),
+            answer("You can see my browser now."),
+            calls(tool_call("stop_screen_share", "hide")),
+            answer("I stopped sharing."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
 
-    async def turn(context: ResponseTurnContext, *_args: object, **_kwargs: object) -> Any:  # noqa: ANN401
-        build = context.reusable_build
-        assert build is not None
-        function = build.spec.functions["start_screen_share"]
-        result = await run_tool_call(function, {"tab_id": "t1"}, _CONTEXT, middleware=build.tool_policy)
-        assert result.value == "The caller now sees it live."
-        return TurnResult("You can see my browser now.")
+    def with_browser(*args: Any, **kwargs: Any) -> AgentBuild:  # noqa: ANN401
+        return call_tools._append_call_toolkit(
+            create_agent(*args, **kwargs),
+            tools._toolkit(browser.source, name="browser"),
+        )
 
-    monkeypatch.setattr("mindroom.ai.ai_response", turn)
-    tooling = await _call_tooling(browser, _call_config(), tmp_path, monkeypatch, responder=True)
+    monkeypatch.setattr(call_tools, "create_agent", with_browser)
+    tooling = await build_call_tools(
+        agent_name=tools.AGENT,
+        config=config,
+        runtime_paths=paths,
+        tool_support=tools._tool_support(config, paths),  # type: ignore[arg-type]
+        room_id="!room:example.org",
+        requester_id=tools.REQUESTER,
+        authorize_operation=browser.authorize,
+        enable_responder=True,
+        reconcile_spoken_response=False,
+        show_share=browser.show,
+    )
+    assert tooling.get_system_prompt is not None
+    assert tooling.share_available is not None
     assert tooling.responder is not None
-    await tooling.responder("Show me your browser", None)
-    shown = len(browser.shown)
-    await _until(lambda: len(browser.shown) > shown + 2)
-    assert None not in browser.shown
     assert tooling.close is not None
+    assert not tooling.share_available()
+    await tooling.get_system_prompt()
+    assert tooling.share_available()
+
+    reply = await tooling.responder("Show me your browser", None)
+    assert reply.text == "You can see my browser now."
+    browser.tabs["t1"] = _jpeg("green")
+    await _until(lambda: browser.shown[-1] == browser.tabs["t1"])
+    assert None not in browser.shown
+
+    await tooling.responder("Stop sharing", None)
+    assert browser.shown[-1] is None
     await tooling.close()
 
 
@@ -456,4 +489,24 @@ async def test_sharing_is_offered_only_when_it_can_work(
     )
     assert not {"start_screen_share", "stop_screen_share"} & set(tools._tool_names(tooling.tools))
     assert tooling.close is not None
+    await tooling.close()
+
+
+@pytest.mark.asyncio
+async def test_voice_model_is_not_told_of_a_share_that_needs_approval(
+    browser: _Browser,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rule on the share itself refuses it in a call, so the voice model must not offer it."""
+    config = _call_config()
+    config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="start_screen_share", action="require_approval")],
+    )
+    tooling = await _call_tooling(browser, config, tmp_path, monkeypatch, responder=True)
+    assert tooling.get_system_prompt is not None
+    assert tooling.share_available is not None
+    assert tooling.close is not None
+    await tooling.get_system_prompt()
+    assert not tooling.share_available()
     await tooling.close()
