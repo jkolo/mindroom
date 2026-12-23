@@ -113,7 +113,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
-    from mindroom.matrix_rtc.share_tools import ShowPicture
+    from mindroom.matrix_rtc.share_tools import ShowVideo
     from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage, RealtimeCallUsage
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.session_storage.store import ConversationStore
@@ -676,7 +676,7 @@ async def build_call_tools(
     set_speaking_rate: Callable[[float], None] | None = None,
     speaking_rate_bounds: tuple[float, float] = REALTIME_SPEAKING_RATE_BOUNDS,
     initial_speaking_rate: float = 1.0,
-    show_share: ShowPicture | None = None,
+    show_share: ShowVideo | None = None,
 ) -> CallAgentTooling:
     """Materialize the agent for the selected voice backend.
 

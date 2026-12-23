@@ -224,8 +224,8 @@ class CallsConfig(BaseModel):
     screen_share_tool: _NonBlankStr | None = Field(
         default=None,
         description=(
-            "Name of a tool that returns a picture, such as a browser's screenshot tool; an agent that has it can show "
-            "that picture live as its screen share in Element Call voice calls"
+            "Name of a tool that starts a live video, such as of a browser tab, and returns its address as stream_url; "
+            "an agent that has it can show that video as its screen share in Element Call voice calls"
         ),
     )
     transcripts: CallTranscriptsConfig = Field(

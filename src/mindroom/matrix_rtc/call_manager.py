@@ -120,7 +120,7 @@ if TYPE_CHECKING:
     from mindroom.matrix_rtc.call_backends import ResolvedVoiceBackend
     from mindroom.matrix_rtc.call_session import VoiceBridgeLike
     from mindroom.matrix_rtc.screen_share import ScreenShare
-    from mindroom.matrix_rtc.share_tools import ShowPicture
+    from mindroom.matrix_rtc.share_tools import ShowVideo
     from mindroom.matrix_rtc.voice_agent import CallVoiceAgentOptions
     from mindroom.matrix_rtc.ws_bridge import WebSocketVoiceBridge
     from mindroom.tool_system.plugins import ConfigPlugins
@@ -2210,7 +2210,7 @@ class CallManager:
         set_speaking_rate: Callable[[float], None],
         on_session_terminated: Callable[[bool], None],
         on_session_error: Callable[[str], None],
-        show_share: ShowPicture | None = None,
+        show_share: ShowVideo | None = None,
     ) -> _PreparedCallAgent:
         room_id = room.room_id
         tooling = None
@@ -2701,7 +2701,7 @@ class CallManager:
         set_speaking_rate: Callable[[float], None] | None = None,
         initial_speaking_rate: float | None = None,
         screen_fence: asyncio.Event | None = None,
-        show_share: ShowPicture | None = None,
+        show_share: ShowVideo | None = None,
     ) -> CallAgentTooling:
         """Build agent tools with the sole caller as the Matrix requester."""
         enable_responder = call_config.backend in {"cascaded", "live"}

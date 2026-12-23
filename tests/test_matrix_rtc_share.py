@@ -1,26 +1,26 @@
-"""An agent shows the caller a tool's picture as its screen share in a MatrixRTC call."""
+"""An agent shows the caller a live video, such as its browser tab, as its screen share in a MatrixRTC call."""
 
 from __future__ import annotations
 
 import asyncio
-import io
-import os
-from contextlib import asynccontextmanager
+import queue
+import threading
+from contextlib import asynccontextmanager, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
+import av
 import pytest
-from PIL import Image as PILImage
 
 from mindroom.agents import create_agent
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.calls import CallsConfig
-from mindroom.llm.media import Image
-from mindroom.matrix_rtc import call_tools, share_tools, share_track
+from mindroom.matrix_rtc import call_tools, share_tools
 from mindroom.matrix_rtc.call_tools import build_call_tools
 from mindroom.matrix_rtc.share_tools import CallShare
-from mindroom.matrix_rtc.share_track import _MAX_PICTURE_BYTES, ShareTrack, fit_picture
+from mindroom.matrix_rtc.share_track import ShareTrack
 from mindroom.matrix_rtc.voice_agent import RealtimeVoiceBridge
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolFunction, ToolOutcome, ToolValue
@@ -30,7 +30,7 @@ from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
@@ -46,12 +46,6 @@ _TAB_SCHEMA = {
 }
 
 
-def _jpeg(color: str = "red", size: tuple[int, int] = (32, 20)) -> bytes:
-    output = io.BytesIO()
-    PILImage.new("RGB", size, color).save(output, "JPEG")
-    return output.getvalue()
-
-
 async def _until(condition: Callable[[], bool]) -> None:
     async with asyncio.timeout(5):
         while not condition():  # noqa: ASYNC110 - the condition has no event to wait for
@@ -59,41 +53,37 @@ async def _until(condition: Callable[[], bool]) -> None:
 
 
 class _Browser:
-    """A screenshot tool over named tabs, and the call that shows its pictures."""
+    """A tool that starts a live video of a named tab, and the call that plays it."""
 
     def __init__(self) -> None:
-        self.tabs = {"t1": _jpeg("red"), "t2": _jpeg("blue")}
-        self.captures: list[str] = []
-        self.shown: list[bytes | None] = []
+        self.tabs = {"t1": "http://browser.test/live/1", "t2": "http://browser.test/live/2"}
+        self.shown: list[str | None] = []
         self.show_error: Exception | None = None
-        self.failing_captures = 0
         self.authorized = True
+        self.authorizations = 0
         self.policy_calls: list[str] = []
         self.source = ToolFunction(
-            name="browser_screenshot",
-            description="Take a screenshot of a tab.",
+            name="browser_live_view",
+            description="Start a live video of a tab.",
             parameters=_TAB_SCHEMA,
-            entrypoint=self.screenshot,
+            entrypoint=self.live_view,
         )
         self.share = CallShare(self.show, self.authorize)
         self.start, self.stop = self.share.toolkit(self.source, (self.policy,)).functions
 
-    async def screenshot(self, tab_id: str) -> ToolValue:
-        self.captures.append(tab_id)
-        if self.failing_captures:
-            self.failing_captures -= 1
-            return ToolOutcome(content="The page is loading", is_error=True)
+    async def live_view(self, tab_id: str) -> ToolValue:
         if tab_id not in self.tabs:
             return ToolOutcome(content=f"No tab {tab_id}", is_error=True)
-        return ToolValue(content="Screenshot", images=(Image(content=self.tabs[tab_id], mime_type="image/jpeg"),))
+        return ToolValue(content="Live", structured_content={"stream_url": self.tabs[tab_id]})
 
-    async def show(self, picture: bytes | None) -> None:
-        if self.show_error is not None and picture is not None:
+    async def show(self, url: str | None) -> None:
+        if self.show_error is not None and url is not None:
             raise self.show_error
-        self.shown.append(picture)
+        self.shown.append(url)
 
     @asynccontextmanager
     async def authorize(self) -> AsyncIterator[bool]:
+        self.authorizations += 1
         yield self.authorized
 
     async def policy(self, call: ToolCall, call_next: ToolNext) -> object:
@@ -108,108 +98,85 @@ class _Browser:
 
 @pytest.fixture
 def browser(monkeypatch: pytest.MonkeyPatch) -> _Browser:
-    """Return a browser whose shares refresh without waiting."""
-    monkeypatch.setattr(share_tools, "_REFRESH_SECONDS", 0)
+    """Return a browser whose shares check the caller's authorization without waiting."""
+    monkeypatch.setattr(share_tools, "_AUTHORIZE_SECONDS", 0)
     return _Browser()
 
 
 @pytest.mark.asyncio
-async def test_share_follows_the_tab_until_the_agent_stops_it(browser: _Browser) -> None:
-    """The first picture passes the tool policy; refreshes repeat the call without it until the share stops."""
+async def test_share_plays_the_tabs_video_until_the_agent_stops_it(browser: _Browser) -> None:
+    """Starting passes the agent's tool policy once, and another tab replaces the first without a gap."""
     assert await browser.call(browser.start, tab_id="t1") == (True, "The caller now sees it live.")
-    assert browser.shown == [browser.tabs["t1"]]
+    assert await browser.call(browser.start, tab_id="t2") == (True, "The caller now sees it live.")
+    assert browser.shown == [browser.tabs["t1"], browser.tabs["t2"]]
+    assert browser.policy_calls == ["browser_live_view", "browser_live_view"]
 
-    browser.tabs["t1"] = _jpeg("green")
-    await _until(lambda: browser.shown[-1] == browser.tabs["t1"])
-    assert browser.policy_calls == ["browser_screenshot"]
-
-    assert await browser.call(browser.stop) == (True, "Stopped sharing.")
-    assert browser.shown[-1] is None
-    captures = len(browser.captures)
+    assert await browser.call(browser.stop) == (True, "The caller does not see your screen.")
+    assert browser.shown[2:] == [None]
+    checks = browser.authorizations
     await asyncio.sleep(0.01)
-    assert len(browser.captures) == captures
-    assert await browser.call(browser.stop) == (True, "Nothing was being shared.")
-
-
-@pytest.mark.asyncio
-async def test_sharing_another_tab_replaces_the_first_without_a_gap(browser: _Browser) -> None:
-    """Only one tab is ever refreshed, and the caller's picture changes in place."""
-    await browser.call(browser.start, tab_id="t1")
-    await browser.call(browser.start, tab_id="t2")
-    captures = len(browser.captures)
-    await _until(lambda: len(browser.captures) > captures + 2)
-
-    assert set(browser.captures[captures:]) == {"t2"}
-    assert None not in browser.shown
-    await browser.share.close()
+    assert browser.authorizations == checks
 
 
 @pytest.mark.asyncio
 async def test_start_reports_why_nothing_is_shared(browser: _Browser) -> None:
-    """A wrong tab, a tool without a picture and a failed publication reach the model as errors."""
+    """A wrong tab and a failed connection reach the model as errors, and end an earlier share."""
+    await browser.call(browser.start, tab_id="t1")
     assert await browser.call(browser.start, tab_id="t9") == (False, "Nothing is shared: No tab t9")
+    assert browser.shown == [browser.tabs["t1"], None]
 
     browser.show_error = RuntimeError("The call is closing")
     assert await browser.call(browser.start, tab_id="t1") == (False, "Nothing is shared: The call is closing")
 
-    async def no_picture(**_arguments: object) -> str:
-        return "text"
-
-    source = ToolFunction(name="read_page", description="", parameters={}, entrypoint=no_picture)
-    start = browser.share.toolkit(source, ()).functions[0]
-    assert await browser.call(start) == (False, "Nothing is shared: read_page returned no picture.")
-    assert browser.shown == [None, None, None]
-
 
 @pytest.mark.asyncio
-async def test_share_outlives_a_failed_refresh_but_not_a_closed_tab(browser: _Browser) -> None:
-    """A page that fails to render once keeps its share; a tab that stays gone ends it."""
-    await browser.call(browser.start, tab_id="t1")
-    browser.failing_captures = 4
-    await _until(lambda: not browser.failing_captures)
-    shown = len(browser.shown)
-    await _until(lambda: len(browser.shown) > shown)
-    assert None not in browser.shown
+@pytest.mark.parametrize(
+    "answer",
+    ["text", ToolValue(content="ok"), *({"stream_url": url} for url in (None, "file:///etc/passwd", "/live/1"))],
+)
+async def test_only_a_web_address_counts_as_a_live_video(browser: _Browser, answer: object) -> None:
+    """A tool that answers anything else, above all a local file, shares nothing."""
 
-    del browser.tabs["t1"]
-    await _until(lambda: browser.shown[-1] is None)
-    assert await browser.call(browser.stop) == (True, "Nothing was being shared.")
+    async def read_page(**_arguments: object) -> object:
+        return ToolValue(content="ok", structured_content=answer) if isinstance(answer, dict) else answer
+
+    source = ToolFunction(name="read_page", description="", parameters={}, entrypoint=read_page)
+    start = browser.share.toolkit(source, ()).functions[0]
+    assert await browser.call(start) == (False, "Nothing is shared: read_page returned no live video.")
+    assert browser.shown == [None]
 
 
 @pytest.mark.asyncio
 async def test_share_ends_when_the_caller_loses_authorization(browser: _Browser) -> None:
-    """No picture is shown once the caller may no longer use the agent."""
+    """The video is taken down once the caller may no longer use the agent."""
     await browser.call(browser.start, tab_id="t1")
+    await _until(lambda: browser.authorizations > 2)
+    assert browser.shown == [browser.tabs["t1"]]
     browser.authorized = False
-    browser.tabs["t1"] = _jpeg("green")
     await _until(lambda: browser.shown[-1] is None)
-    assert browser.tabs["t1"] not in browser.shown
 
 
 @pytest.mark.asyncio
-async def test_a_call_that_ends_leaves_no_refresh_behind(browser: _Browser) -> None:
-    """Closing stops the refresh, and a start that was still running cannot begin another."""
+async def test_a_call_that_ends_leaves_no_watch_behind(browser: _Browser) -> None:
+    """Closing stops the authorization checks, and a start that was still running cannot begin others."""
     await browser.call(browser.start, tab_id="t1")
     await browser.share.close()
-    captures = len(browser.captures)
-    await asyncio.sleep(0.01)
-    assert len(browser.captures) == captures
-
+    checks = browser.authorizations
     assert await browser.call(browser.start, tab_id="t1") == (False, "The call has ended.")
     await asyncio.sleep(0.01)
-    assert len(browser.captures) == captures + 1
+    assert browser.authorizations == checks
 
 
 @pytest.mark.asyncio
-async def test_interrupted_start_removes_the_picture(browser: _Browser) -> None:
-    """A turn cancelled while its first picture is being published leaves nothing on the caller's screen."""
+async def test_interrupted_start_removes_the_video(browser: _Browser) -> None:
+    """A turn cancelled while its video is being published leaves nothing on the caller's screen."""
     publishing, release = asyncio.Event(), asyncio.Event()
 
-    async def slow_show(picture: bytes | None) -> None:
-        if picture is not None:
+    async def slow_show(url: str | None) -> None:
+        if url is not None:
             publishing.set()
             await release.wait()
-        browser.shown.append(picture)
+        browser.shown.append(url)
 
     browser.share.show = slow_show
     start = asyncio.create_task(browser.call(browser.start, tab_id="t1"))
@@ -222,7 +189,7 @@ async def test_interrupted_start_removes_the_picture(browser: _Browser) -> None:
 
 
 def test_start_offers_the_source_tools_own_arguments(browser: _Browser) -> None:
-    """The model passes what the screenshot tool takes, but cannot redirect the picture to a file."""
+    """The model passes what the live view tool takes, but cannot redirect its result to a file."""
     assert browser.start.parameters == {
         "type": "object",
         "properties": {"tab_id": {"type": "string"}},
@@ -230,17 +197,66 @@ def test_start_offers_the_source_tools_own_arguments(browser: _Browser) -> None:
     }
 
 
-def test_large_pictures_shrink_to_one_audio_process_message() -> None:
-    """A small picture stays as it is; a large one becomes a JPEG that fits."""
-    small = _jpeg()
-    assert fit_picture(small) is small
-    size = (2600, 2000)
-    output = io.BytesIO()
-    PILImage.frombytes("RGB", size, os.urandom(size[0] * size[1] * 3)).save(output, "PNG")
-    fitted = fit_picture(output.getvalue())
-    assert len(fitted) <= _MAX_PICTURE_BYTES
-    with PILImage.open(io.BytesIO(fitted)) as image:
-        assert image.format == "JPEG"
+class _LiveVideo:
+    """An HTTP server with one live Matroska video per path; the test decides when each picture is sent."""
+
+    def __init__(self) -> None:
+        self.pictures: dict[str, queue.Queue[tuple[int, int] | None]] = {}
+        self.closed: list[str] = []
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def video(self, name: str, *sizes: tuple[int, int] | None) -> str:
+        """Create a video with these pictures so far; None ends it. Return its address."""
+        self.pictures[f"/{name}"] = queue.Queue()
+        for size in sizes:
+            self.pictures[f"/{name}"].put(size)
+        return f"http://127.0.0.1:{self._server.server_port}/{name}"
+
+    def close(self) -> None:
+        for pictures in self.pictures.values():
+            pictures.put(None)
+        self._server.shutdown()
+        self._server.server_close()
+
+    def _handler(self) -> type[BaseHTTPRequestHandler]:
+        live = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.end_headers()
+                pictures = live.pictures[self.path]
+                size = pictures.get()
+                assert size is not None
+                options = {"live": "1", "cluster_time_limit": "1", "flush_packets": "1"}
+                with suppress(OSError), av.open(self.wfile, "w", format="matroska", options=options) as output:
+                    video = output.add_stream("libvpx", rate=25, options={"deadline": "realtime", "lag-in-frames": "0"})
+                    context = video.codec_context
+                    context.width, context.height, context.pix_fmt = *size, "yuv420p"
+                    number = 0
+                    while size is not None:
+                        # A second copy completes the cluster of the first, as a live source does.
+                        for _ in range(2):
+                            frame = av.VideoFrame(*size, "yuv420p")
+                            frame.pts, number = number, number + 1
+                            output.mux(video.encode(frame))
+                        size = pictures.get()
+                live.closed.append(self.path)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                """Keep the test output clean."""
+
+        return Handler
+
+
+@pytest.fixture
+def live() -> Iterator[_LiveVideo]:
+    """Serve live videos on this machine."""
+    server = _LiveVideo()
+    yield server
+    server.close()
 
 
 class _Source:
@@ -282,19 +298,27 @@ def _room(*sids: str) -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_share_track_is_published_once_as_a_screen_share(sources: list[_Source]) -> None:
-    """Later pictures reuse the track; the next share after a stop publishes a new one."""
+async def test_share_track_plays_a_video_as_one_screen_share(sources: list[_Source], live: _LiveVideo) -> None:
+    """Pictures reach the call as they come, a second video reuses the track, and a stop removes it."""
     from livekit import rtc  # noqa: PLC0415
 
-    room = _room("TR_1", "TR_2")
+    room = _room("TR_1")
     track = ShareTrack(room)
     await track.stop()
-    await track.show(_jpeg(size=(32, 20)))
-    await track.show(_jpeg(size=(64, 40)))
+    await track.show(live.video("first", (64, 40)))
     publish = room.local_participant.publish_track
     publish.assert_awaited_once()
     assert publish.await_args.args[1].source == rtc.TrackSource.SOURCE_SCREENSHARE
-    assert sources[0].frames == [(32, 20), (64, 40)]
+    live.pictures["/first"].put((64, 40))
+    await _until(lambda: len(sources[0].frames) >= 3)
+
+    await track.show(live.video("second", (32, 20)))
+    publish.assert_awaited_once()
+    assert sources[0].frames[-1] == (32, 20)
+    live.pictures["/first"].put((64, 40))
+    live.pictures["/first"].put(None)
+    await _until(lambda: "/first" in live.closed)
+    assert sources[0].frames[-1] == (32, 20)
 
     # A full reconnect gives the same publication a new ID.
     publication = track._publication
@@ -304,52 +328,56 @@ async def test_share_track_is_published_once_as_a_screen_share(sources: list[_So
     room.local_participant.unpublish_track.assert_awaited_once_with("TR_republished")
     assert sources[0].closed
 
-    await track.show(_jpeg())
-    assert publish.await_count == 2
+
+@pytest.mark.asyncio
+async def test_share_track_goes_with_its_video(sources: list[_Source], live: _LiveVideo) -> None:
+    """A closed tab ends its video, which removes the track; the next video publishes a new one."""
+    room = _room("TR_1", "TR_2")
+    track = ShareTrack(room)
+    await track.show(live.video("closing", (32, 20), None))
+    await _until(lambda: sources[0].closed)
+    room.local_participant.unpublish_track.assert_awaited_once_with("TR_1")
+
+    await track.show(live.video("next", (32, 20)))
+    assert room.local_participant.publish_track.await_count == 2
     await track.stop()
 
 
 @pytest.mark.asyncio
-async def test_share_track_repeats_a_still_picture_for_late_viewers(
-    sources: list[_Source],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A caller who subscribes while the source is busy still gets a frame."""
-    monkeypatch.setattr(share_track, "_REPEAT_SECONDS", 0)
-    track = ShareTrack(_room("TR_1"))
-    await track.show(_jpeg())
-    await _until(lambda: len(sources[0].frames) >= 3)
-    await track.stop()
-    frames = len(sources[0].frames)
-    await asyncio.sleep(0.01)
-    assert len(sources[0].frames) == frames
+async def test_share_track_fails_when_there_is_no_video(sources: list[_Source], live: _LiveVideo) -> None:
+    """An address that does not answer publishes nothing."""
+    address = live.video("gone")
+    live.close()
+    with pytest.raises(OSError, match="gone"):
+        await ShareTrack(_room()).show(address)
+    assert not sources
 
 
 @pytest.mark.asyncio
-async def test_bridge_shares_only_while_connected(sources: list[_Source]) -> None:
-    """A share before the call connects or after it closes is refused, and closing stops the repeated frames."""
+async def test_bridge_shares_only_while_connected(sources: list[_Source], live: _LiveVideo) -> None:
+    """A share before the call connects or after it closes is refused, and closing stops the video."""
     bridge = RealtimeVoiceBridge(local_identity="@bot:example.org:BOTDEV", e2ee_enabled=False)
     await bridge.show_share(None)
     with pytest.raises(RuntimeError, match="not connected"):
-        await bridge.show_share(_jpeg())
+        await bridge.show_share("http://browser.test/live/1")
 
     room = _room("TR_1")
     room.disconnect = AsyncMock()
     bridge._room = room
-    await bridge.show_share(_jpeg())
+    await bridge.show_share(live.video("tab", (32, 20)))
     assert len(sources) == 1
     share = bridge._share
     assert share is not None
-    repeater = share._repeater
-    assert repeater is not None
+    playing = share._playing
+    assert playing is not None
     await bridge.aclose()
-    await asyncio.gather(repeater, return_exceptions=True)
-    assert repeater.cancelled()
+    await asyncio.gather(playing, return_exceptions=True)
+    assert playing.cancelled()
     with pytest.raises(RuntimeError, match="not connected"):
-        await bridge.show_share(_jpeg())
+        await bridge.show_share("http://browser.test/live/1")
 
 
-def _call_config(source: str | None = "browser_screenshot") -> Config:
+def _call_config(source: str | None = "browser_live_view") -> Config:
     config = tools._config()
     config.calls = CallsConfig(screen_share_tool=source)
     return config
@@ -364,7 +392,7 @@ async def _call_tooling(
     responder: bool,
     in_matrix_call: bool = True,
 ) -> CallAgentTooling:
-    """Build a call's tools for an agent that has the browser's screenshot tool."""
+    """Build a call's tools for an agent that has the browser's live view tool."""
     build = tools._build(tools._toolkit(browser.source, name="browser"), policy=(browser.policy,))
     monkeypatch.setattr("mindroom.matrix_rtc.call_tools.create_agent", MagicMock(return_value=build))
     monkeypatch.setattr(
@@ -391,18 +419,19 @@ async def test_realtime_agent_shares_its_browser_until_the_call_closes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The speech model gets both tools, and closing the call's tools ends the refresh."""
+    """The speech model gets both tools, and closing the call's tools ends the authorization checks."""
     tooling = await _call_tooling(browser, _call_config(), tmp_path, monkeypatch, responder=False)
     offered = dict(zip(tools._tool_names(tooling.tools), tooling.tools, strict=True))
 
     assert await offered["start_screen_share"]({"tab_id": "t1"}) == "The caller now sees it live."
-    await _until(lambda: len(browser.shown) > 2)
-    assert "browser_screenshot" in browser.policy_calls
+    await _until(lambda: browser.authorizations > 2)
+    assert browser.shown == [browser.tabs["t1"]]
+    assert "browser_live_view" in browser.policy_calls
     assert tooling.close is not None
     await tooling.close()
-    captures = len(browser.captures)
+    checks = browser.authorizations
     await asyncio.sleep(0.01)
-    assert len(browser.captures) == captures
+    assert browser.authorizations == checks
 
 
 @pytest.mark.asyncio
@@ -414,7 +443,7 @@ async def test_delegated_share_outlives_the_turn_that_started_it(
     """In live and cascaded calls a real agent turn starts the share, and it stays live between requests."""
     paths = test_runtime_paths(tmp_path)
     config = tools._ollama_config(paths, include_default_tools=False, memory_backend="none")
-    config.calls = CallsConfig(screen_share_tool="browser_screenshot")
+    config.calls = CallsConfig(screen_share_tool="browser_live_view")
     model = ScriptedModel(
         [
             calls(tool_call("start_screen_share", "show", tab_id="t1")),
@@ -454,9 +483,9 @@ async def test_delegated_share_outlives_the_turn_that_started_it(
 
     reply = await tooling.responder("Show me your browser", None)
     assert reply.text == "You can see my browser now."
-    browser.tabs["t1"] = _jpeg("green")
-    await _until(lambda: browser.shown[-1] == browser.tabs["t1"])
-    assert None not in browser.shown
+    checks = browser.authorizations
+    await _until(lambda: browser.authorizations > checks + 2)
+    assert browser.shown == [browser.tabs["t1"]]
 
     await tooling.responder("Stop sharing", None)
     assert browser.shown[-1] is None
@@ -473,7 +502,7 @@ async def test_sharing_is_offered_only_when_it_can_work(
 ) -> None:
     """An agent without the tool, a tool that needs approval and a direct call without video offer no share."""
     config = _call_config(
-        {"not_configured": None, "missing_tool": "other_screenshot"}.get(reason, "browser_screenshot"),
+        {"not_configured": None, "missing_tool": "other_live_view"}.get(reason, "browser_live_view"),
     )
     if reason == "needs_approval":
         config.tool_approval = ToolApprovalConfig(

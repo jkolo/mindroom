@@ -1,7 +1,7 @@
-"""Let an agent show the caller a live picture, such as its browser tab, as its screen share in a MatrixRTC call.
+"""Let an agent show the caller a live video, such as its browser tab, as its screen share in a MatrixRTC call.
 
-``calls.screen_share_tool`` names one of the agent's own tools that returns a picture. ``start_screen_share`` takes
-that tool's arguments and shows its picture; the call then repeats the tool call to keep the picture live.
+``calls.screen_share_tool`` names one of the agent's own tools that starts a live video and returns its address as
+``stream_url``. ``start_screen_share`` takes that tool's arguments and plays the video in the call.
 """
 
 from __future__ import annotations
@@ -10,10 +10,10 @@ import asyncio
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.logging_config import get_logger
-from mindroom.matrix_rtc.share_track import fit_picture
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.tool_function import (
@@ -30,36 +30,34 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.invocation import ToolCallContext, ToolMiddleware
 
-__all__ = ["START_SCREEN_SHARE", "CallShare", "ShowPicture"]
+__all__ = ["START_SCREEN_SHARE", "CallShare", "ShowVideo"]
 
 START_SCREEN_SHARE = "start_screen_share"
 
-#: Shows one picture in the call, or ends the share for None.
-type ShowPicture = Callable[[bytes | None], Coroutine[Any, Any, None]]
+#: Plays the live video at one address in the call, or ends the share for None.
+type ShowVideo = Callable[[str | None], Coroutine[Any, Any, None]]
 
 logger = get_logger(__name__)
 
-_REFRESH_SECONDS = 0.5
-#: One failed picture is often a page that is just loading; this many in a row is a closed tab or a lost tool.
-_MAX_FAILURES = 5
+_AUTHORIZE_SECONDS = 1.0
 
 
-class _NoPictureError(Exception):
-    """The source tool answered without a picture."""
+class _NoVideoError(Exception):
+    """The source tool answered without a live video."""
 
 
 @dataclass
 class CallShare:
-    """The one picture an agent shares in a call, until it stops it, the source fails or the call ends."""
+    """The one video an agent shares in a call, until it stops it, the video ends or the call does."""
 
-    show: ShowPicture
+    show: ShowVideo
     authorize_operation: Callable[[], AbstractAsyncContextManager[bool]]
-    _refresh: asyncio.Task[None] | None = field(default=None, init=False)
+    _watch: asyncio.Task[None] | None = field(default=None, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _closed: bool = field(default=False, init=False)
 
     def toolkit(self, source: ToolFunction, policy: Sequence[ToolMiddleware]) -> AdaptedToolkit:
-        """Build the call-only tools that share the picture ``source`` returns under the agent's tool ``policy``."""
+        """Build the call-only tools that share the video ``source`` starts under the agent's tool ``policy``."""
 
         async def start(**arguments: object) -> str | ToolOutcome:
             return await self._start(source, arguments, policy)
@@ -70,8 +68,8 @@ class CallShare:
                 ToolFunction(
                     name=START_SCREEN_SHARE,
                     description=(
-                        f"Show the caller, live in this call, what {source.name} captures, with its arguments. "
-                        "Use it when the caller wants to see or follow what you do there. It keeps updating while "
+                        f"Show the caller, live in this call, the video of {source.name}, with its arguments. "
+                        "Use it when the caller wants to see or follow what you do there. It stays live while "
                         "you work, replaces an earlier share, and ends when its source closes or the call ends."
                     ),
                     parameters=_without_output_path(source.parameters),
@@ -100,74 +98,57 @@ class CallShare:
         call = current_tool_call()
         assert call is not None
         async with self._lock:
-            # The last picture of an earlier share stays up until this one replaces it.
-            await self._cancel_refresh()
             try:
-                # Hooks, approvals and the tool record see this first call; the refreshes only repeat it.
-                picture = await _capture(source, arguments, call.context, policy)
-                await run_coroutine_until_complete(self.show(picture))
+                url = await _stream_url(source, arguments, call.context, policy)
+                # An earlier video plays on until this one replaces it.
+                await run_coroutine_until_complete(self.show(url))
             except asyncio.CancelledError:
-                await run_coroutine_until_complete(self._hide())
+                await run_coroutine_until_complete(self._end())
                 raise
             except Exception as error:
-                await self._hide()
+                await self._end()
                 return ToolOutcome(content=f"Nothing is shared: {error}", is_error=True)
             if self._closed:
                 return ToolOutcome(content="The call has ended.", is_error=True)
-            self._refresh = asyncio.create_task(self._keep_live(source, arguments, call.context))
+            if self._watch is None or self._watch.done():
+                self._watch = asyncio.create_task(self._end_when_unauthorized())
         return "The caller now sees it live."
 
     async def _stop(self) -> str:
         async with self._lock:
-            sharing = self._refresh is not None and not self._refresh.done()
-            await self._cancel_refresh()
-            await self._hide()
-        return "Stopped sharing." if sharing else "Nothing was being shared."
+            await self._end()
+        return "The caller does not see your screen."
 
     async def close(self) -> None:
-        """Stop refreshing once the call ends; leaving the call removes the share itself."""
+        """Stop watching once the call ends; leaving the call removes the share itself."""
         self._closed = True
-        await self._cancel_refresh()
+        await self._cancel_watch()
 
-    async def _cancel_refresh(self) -> None:
-        refresh, self._refresh = self._refresh, None
-        if refresh is not None:
-            refresh.cancel()
-            await asyncio.gather(refresh, return_exceptions=True)
+    async def _end(self) -> None:
+        await self._cancel_watch()
+        await self._hide()
+
+    async def _cancel_watch(self) -> None:
+        watch, self._watch = self._watch, None
+        if watch is not None:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
 
     async def _hide(self) -> None:
         # A bridge that is already gone took the share with it.
         with suppress(Exception):
             await self.show(None)
 
-    async def _keep_live(self, source: ToolFunction, arguments: dict[str, Any], context: ToolCallContext) -> None:
-        """Repeat the source call for as long as the caller stays authorized and the source answers."""
-        reason = await self._repeat(source, arguments, context)
-        logger.info("call_share_ended", tool=source.name, reason=reason)
-        await self._hide()
-
-    async def _repeat(self, source: ToolFunction, arguments: dict[str, Any], context: ToolCallContext) -> str:
-        """Refresh the picture until it cannot be, and return why."""
-        failures = 0
-        while failures < _MAX_FAILURES:
-            await asyncio.sleep(_REFRESH_SECONDS)
-            try:
-                picture = await _capture(source, arguments, context, ())
-            except Exception as error:
-                failures += 1
-                logger.debug("call_share_refresh_failed", tool=source.name, error_type=type(error).__name__)
-                continue
-            failures = 0
-            # The authorization fence holds up config reloads, so it covers showing the picture, not a slow capture.
+    async def _end_when_unauthorized(self) -> None:
+        """End the share once the caller may no longer use the agent."""
+        authorized = True
+        while authorized:
+            await asyncio.sleep(_AUTHORIZE_SECONDS)
+            # The authorization fence holds up config reloads, so it is only passed and never held while video plays.
             async with self.authorize_operation() as authorized:
-                if not authorized:
-                    return "unauthorized"
-                try:
-                    await self.show(picture)
-                except Exception as error:
-                    logger.warning("call_share_publish_failed", tool=source.name, error_type=type(error).__name__)
-                    return "publish_failed"
-        return "source_failed"
+                pass
+        logger.info("call_share_ended", reason="unauthorized")
+        await self._hide()
 
 
 def _without_output_path(parameters: Mapping[str, Any]) -> dict[str, Any]:
@@ -178,18 +159,19 @@ def _without_output_path(parameters: Mapping[str, Any]) -> dict[str, Any]:
     return {**parameters, "properties": properties}
 
 
-async def _capture(
+async def _stream_url(
     source: ToolFunction,
     arguments: dict[str, Any],
     context: ToolCallContext,
     policy: Sequence[ToolMiddleware],
-) -> bytes:
-    """Call ``source`` once and return its picture, or raise with why there is none."""
+) -> str:
+    """Call ``source`` and return the address of the live video it started, or raise with why there is none."""
     result = await run_tool_call(source, arguments, context, middleware=policy)
     if not result.succeeded:
-        raise _NoPictureError(result.failure_text)
-    images = result.value.images if isinstance(result.value, ToolValue) else ()
-    if not images or (picture := images[0].content) is None:
-        msg = f"{source.name} returned no picture."
-        raise _NoPictureError(msg)
-    return await asyncio.to_thread(fit_picture, picture)
+        raise _NoVideoError(result.failure_text)
+    data = result.value.structured_content if isinstance(result.value, ToolValue) else None
+    url = data.get("stream_url") if isinstance(data, dict) else None
+    if not isinstance(url, str) or urlsplit(url).scheme not in {"http", "https"}:
+        msg = f"{source.name} returned no live video."
+        raise _NoVideoError(msg)
+    return url

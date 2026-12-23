@@ -909,15 +909,15 @@ class RealtimeVoiceBridge(VoiceSession):
         self._apply_output_permissions()
         logger.info("call_sfu_connected", url=grant.url, identity=self._local_identity)
 
-    async def show_share(self, picture: bytes | None) -> None:
-        """Show one picture as our screen share in the call, or end the share for None."""
-        if picture is not None:
+    async def show_share(self, url: str | None) -> None:
+        """Play the live video at ``url`` as our screen share in the call, or end the share for None."""
+        if url is not None:
             if self._room is None:
                 msg = "The call is not connected"
                 raise RuntimeError(msg)
             if self._share is None:
                 self._share = ShareTrack(self._room)
-            await self._share.show(picture)
+            await self._share.show(url)
         elif self._share is not None:
             await self._share.stop()
 

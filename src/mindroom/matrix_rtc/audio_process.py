@@ -15,7 +15,6 @@ one idle process is kept started ahead of the next call.
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import os
 import signal
@@ -391,13 +390,12 @@ class ProcessLiveVoiceBridge:
         if self._close_task is None:
             self._send({"type": "SetSpeakingRate", "speed": rate})
 
-    async def show_share(self, picture: bytes | None) -> None:
-        """Have the child show one picture as the agent's screen share, or end the share for None."""
+    async def show_share(self, url: str | None) -> None:
+        """Have the child play the live video at ``url`` as the agent's screen share, or end the share for None."""
         if self._close_task is not None:
             msg = "The call is closing"
             raise RuntimeError(msg)
-        encoded = base64.b64encode(picture).decode() if picture is not None else None
-        await self._call({"type": "ShowShare", "picture": encoded})
+        await self._call({"type": "ShowShare", "url": url})
 
     def begin_close(self) -> None:
         """Fence delegated work and signal Close before any teardown wait; keep reading final usage."""

@@ -228,9 +228,9 @@ class FakeBridge:
         """Record a speaking-rate adjustment."""
         self.speaking_rates.append(rate)
 
-    async def show_share(self, picture: bytes | None) -> None:
-        """Record a shared picture."""
-        self.shared.append(picture)
+    async def show_share(self, url: str | None) -> None:
+        """Record a shared video."""
+        self.shared.append(url)
 
     async def aclose(self) -> None:
         """Record the close."""

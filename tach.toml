@@ -9763,13 +9763,12 @@ visibility = ["mindroom.matrix_rtc.live_voice_agent"]
 
 [[modules]]
 path = "mindroom.matrix_rtc.share_track"
-depends_on = []
-visibility = ["mindroom.matrix_rtc.share_tools", "mindroom.matrix_rtc.voice_agent"]
+depends_on = ["mindroom.logging_config"]
+visibility = ["mindroom.matrix_rtc.voice_agent"]
 
 [[modules]]
 path = "mindroom.matrix_rtc.share_tools"
 depends_on = [
-    "mindroom.matrix_rtc.share_track",
     "mindroom.background_tasks",
     "mindroom.logging_config",
     "mindroom.tool_system.context_scope",

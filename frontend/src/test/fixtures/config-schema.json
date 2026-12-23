@@ -1448,7 +1448,7 @@
             }
           ],
           "default": null,
-          "description": "Name of a tool that returns a picture, such as a browser's screenshot tool; an agent that has it can show that picture live as its screen share in Element Call voice calls",
+          "description": "Name of a tool that starts a live video, such as of a browser tab, and returns its address as stream_url; an agent that has it can show that video as its screen share in Element Call voice calls",
           "title": "Screen Share Tool"
         },
         "transcripts": {

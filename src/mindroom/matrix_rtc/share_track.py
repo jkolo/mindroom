@@ -1,115 +1,122 @@
-"""Publish pictures from the agent as its screen share in a MatrixRTC call.
+"""Play a live video as the agent's screen share in a MatrixRTC call.
 
 The opposite direction of ``screen_track``, which reads the caller's screen. The bridge that owns the LiveKit room
-owns the track, so call encryption and the roster's subscription permissions cover it like the agent's voice.
+fetches the video and owns the track, so call encryption and the roster's subscription permissions cover it like the
+agent's voice, and no picture crosses the call audio process boundary.
 """
 
 from __future__ import annotations
 
 import asyncio
-import io
 from typing import TYPE_CHECKING
 
+from mindroom.logging_config import get_logger
+
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from livekit import rtc
 
-__all__ = ["ShareTrack", "fit_picture"]
+__all__ = ["ShareTrack"]
 
-#: Leaves room for base64 and JSON in one audio process message.
-_MAX_PICTURE_BYTES = 512 * 1024
-_MAX_SIDE = 1920
-_MAX_BITRATE = 1_500_000
-_MAX_FRAMERATE = 5.0
-#: A caller who subscribes after a picture was sent sees nothing until another frame, so the last one is repeated.
-_REPEAT_SECONDS = 1.0
+logger = get_logger(__name__)
 
-
-def fit_picture(picture: bytes) -> bytes:
-    """Return ``picture`` as it is when it fits one message, else as the best JPEG that does."""
-    from PIL import Image  # noqa: PLC0415
-
-    if len(picture) <= _MAX_PICTURE_BYTES:
-        return picture
-    with Image.open(io.BytesIO(picture)) as image:
-        pixels = image.convert("RGB")
-    for side, quality in ((_MAX_SIDE, 80), (_MAX_SIDE, 50), (_MAX_SIDE // 2, 50)):
-        pixels.thumbnail((side, side))
-        output = io.BytesIO()
-        pixels.save(output, "JPEG", quality=quality)
-        if output.tell() <= _MAX_PICTURE_BYTES:
-            return output.getvalue()
-    msg = "The picture is too large to share"
-    raise ValueError(msg)
+#: Limits for connecting and for silence; a live source repeats a still picture well within the second.
+_OPEN_SECONDS = 10.0
+_SILENCE_SECONDS = 5.0
+#: Start on the first picture instead of analyzing seconds of video, and never follow the video to a local file.
+_OPTIONS = {"probesize": "32768", "analyzeduration": "0", "protocol_whitelist": "http,https,tcp,tls"}
+_MAX_BITRATE = 3_000_000
+_MAX_FRAMERATE = 30.0
 
 
-def _decode(picture: bytes) -> rtc.VideoFrame:
+def _frames(url: str) -> Iterator[rtc.VideoFrame]:
+    """Yield the pictures of the live Matroska or WebM video at ``url`` as they arrive, blocking in between."""
+    import av  # noqa: PLC0415
     from livekit import rtc  # noqa: PLC0415
-    from PIL import Image  # noqa: PLC0415
 
-    with Image.open(io.BytesIO(picture)) as image:
-        image.thumbnail((_MAX_SIDE, _MAX_SIDE))
-        pixels = image.convert("RGBA").tobytes()
-        return rtc.VideoFrame(image.width, image.height, rtc.VideoBufferType.RGBA, pixels)
+    with av.open(url, format="matroska", options=_OPTIONS, timeout=(_OPEN_SECONDS, _SILENCE_SECONDS)) as video:
+        for frame in video.decode(video=0):
+            pixels = frame.to_ndarray(format="yuv420p").tobytes()
+            yield rtc.VideoFrame(frame.width, frame.height, rtc.VideoBufferType.I420, pixels)
+
+
+async def _next(frames: Iterator[rtc.VideoFrame]) -> rtc.VideoFrame | None:
+    """Return the next picture, or None at the end; reading and decoding stay off the loop that carries call audio."""
+    return await asyncio.to_thread(lambda: next(frames, None))
 
 
 class ShareTrack:
-    """One screen share track, published with its first picture and removed when it stops."""
+    """One screen share track, published with the first picture of its video and removed when the video ends."""
 
     def __init__(self, room: rtc.Room) -> None:
         self._room = room
         self._source: rtc.VideoSource | None = None
         self._publication: rtc.LocalTrackPublication | None = None
-        self._frame: rtc.VideoFrame | None = None
-        self._repeater: asyncio.Task[None] | None = None
-        # Pictures and stops apply in the order they came, so a stop always ends the share before it.
+        self._playing: asyncio.Task[None] | None = None
+        # Videos and stops apply in the order they came, so a stop always ends the share before it.
         self._lock = asyncio.Lock()
 
-    async def show(self, picture: bytes) -> None:
-        """Show ``picture`` until the next one, publishing the track for the first."""
+    async def show(self, url: str) -> None:
+        """Play the video at ``url`` in place of an earlier one; return once its first picture is in the call."""
+        async with self._lock:
+            frames = _frames(url)
+            frame = await _next(frames)
+            if frame is None:
+                msg = "The live video has already ended"
+                raise RuntimeError(msg)
+            self.close()
+            source = self._source or await self._publish(frame)
+            source.capture_frame(frame)
+            self._playing = asyncio.create_task(self._play(frames, source))
+
+    async def _publish(self, frame: rtc.VideoFrame) -> rtc.VideoSource:
         from livekit import rtc  # noqa: PLC0415
 
-        async with self._lock:
-            # Decoding and converting a picture stay off the loop that carries call audio.
-            self._frame = await asyncio.to_thread(_decode, picture)
-            if self._source is None:
-                source = rtc.VideoSource(self._frame.width, self._frame.height, is_screencast=True)
-                self._publication = await self._room.local_participant.publish_track(
-                    rtc.LocalVideoTrack.create_video_track("screen", source),
-                    rtc.TrackPublishOptions(
-                        source=rtc.TrackSource.SOURCE_SCREENSHARE,
-                        video_codec=rtc.VideoCodec.VP8,
-                        video_encoding=rtc.VideoEncoding(max_bitrate=_MAX_BITRATE, max_framerate=_MAX_FRAMERATE),
-                        simulcast=False,
-                    ),
-                )
-                self._source = source
-                self._repeater = asyncio.create_task(self._repeat())
-            await asyncio.to_thread(self._source.capture_frame, self._frame)
+        source = rtc.VideoSource(frame.width, frame.height, is_screencast=True)
+        self._publication = await self._room.local_participant.publish_track(
+            rtc.LocalVideoTrack.create_video_track("screen", source),
+            rtc.TrackPublishOptions(
+                source=rtc.TrackSource.SOURCE_SCREENSHARE,
+                video_codec=rtc.VideoCodec.VP8,
+                video_encoding=rtc.VideoEncoding(max_bitrate=_MAX_BITRATE, max_framerate=_MAX_FRAMERATE),
+                simulcast=False,
+            ),
+        )
+        self._source = source
+        return source
 
-    async def _repeat(self) -> None:
-        while True:
-            await asyncio.sleep(_REPEAT_SECONDS)
-            async with self._lock:
-                if self._source is not None and self._frame is not None:
-                    await asyncio.to_thread(self._source.capture_frame, self._frame)
+    async def _play(self, frames: Iterator[rtc.VideoFrame], source: rtc.VideoSource) -> None:
+        """Send each picture as it arrives, and remove the track when the video ends or breaks off."""
+        error_type = None
+        try:
+            while (frame := await _next(frames)) is not None:
+                source.capture_frame(frame)
+        except Exception as error:
+            error_type = type(error).__name__
+        logger.info("call_share_video_ended", error_type=error_type)
+        async with self._lock:
+            await self._unpublish()
 
     def close(self) -> None:
-        """Stop sending because the room is about to disconnect, which removes the track."""
-        if self._repeater is not None:
-            self._repeater.cancel()
-            self._repeater = None
+        """Stop playing; a room that disconnects next removes the track itself."""
+        if self._playing is not None:
+            self._playing.cancel()
+            self._playing = None
 
     async def stop(self) -> None:
         """Remove the published track, if any."""
         async with self._lock:
             self.close()
-            self._frame = None
-            source, self._source = self._source, None
-            publication, self._publication = self._publication, None
-            if source is None or publication is None:
-                return
-            try:
-                # Read the ID only now: a full reconnect republishes the track under a new one.
-                await self._room.local_participant.unpublish_track(publication.sid)
-            finally:
-                await source.aclose()
+            await self._unpublish()
+
+    async def _unpublish(self) -> None:
+        source, self._source = self._source, None
+        publication, self._publication = self._publication, None
+        if source is None or publication is None:
+            return
+        try:
+            # Read the ID only now: a full reconnect republishes the track under a new one.
+            await self._room.local_participant.unpublish_track(publication.sid)
+        finally:
+            await source.aclose()

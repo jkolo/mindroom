@@ -43,7 +43,6 @@ from mindroom.matrix_rtc.screen_share import (
     verified_caller_turn,
 )
 from mindroom.matrix_rtc.screen_track import LatestScreenFrame
-from mindroom.matrix_rtc.share_track import _MAX_PICTURE_BYTES
 from mindroom.matrix_rtc.voice_agent import (
     CallAgentResponse,
     LiveVoiceAgentOptions,
@@ -204,11 +203,11 @@ class FakeLiveBridge:
 
     share_error: Exception | None = None
 
-    async def show_share(self, picture: bytes | None) -> None:
-        """Record a shared picture, or fail as configured."""
+    async def show_share(self, url: str | None) -> None:
+        """Record a shared video, or fail as configured."""
         if self.share_error is not None:
             raise self.share_error
-        self.calls.append(("share", picture))
+        self.calls.append(("share", url))
 
     async def start_agent(self, options: LiveVoiceAgentOptions) -> None:
         """Keep the options the child built, then hang if configured to."""
@@ -1107,21 +1106,21 @@ async def test_proxy_forwards_speed_custom_voice_and_mid_call_set_speaking_rate(
 
 
 @pytest.mark.asyncio
-async def test_proxy_shows_the_largest_picture_and_reports_what_the_child_could_not_show() -> None:
-    """Pictures cross the process boundary whole, and a share after the call closed is refused."""
-    picture = os.urandom(_MAX_PICTURE_BYTES)
+async def test_proxy_has_the_child_play_a_share_and_reports_why_it_could_not() -> None:
+    """The child fetches the video itself, and a share after the call closed is refused."""
+    url = "http://browser.test/live/1"
     async with proxy_bridge() as (bridge, bridges, _children):
-        await bridge.show_share(picture)
+        await bridge.show_share(url)
         await bridge.show_share(None)
-        assert bridges[0].calls == [("share", picture), ("share", None)]
+        assert bridges[0].calls == [("share", url), ("share", None)]
 
         bridges[0].share_error = RuntimeError("publish failed")
         with pytest.raises(RuntimeError, match="publish failed"):
-            await bridge.show_share(picture)
+            await bridge.show_share(url)
 
         bridge.begin_close()
         with pytest.raises(RuntimeError, match="closing"):
-            await bridge.show_share(picture)
+            await bridge.show_share(url)
 
 
 @pytest.mark.asyncio

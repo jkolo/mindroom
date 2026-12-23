@@ -103,8 +103,8 @@ class VoiceBridgeLike(Protocol):
         """Adjust the voice speaking rate for subsequent speech."""
         ...
 
-    async def show_share(self, picture: bytes | None) -> None:
-        """Show one picture as the agent's screen share, or end the share for None."""
+    async def show_share(self, url: str | None) -> None:
+        """Play the live video at ``url`` as the agent's screen share, or end the share for None."""
         ...
 
     async def aclose(self) -> None:
