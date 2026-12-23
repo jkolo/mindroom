@@ -32,6 +32,7 @@ from mindroom.matrix_rtc.audio_protocol import (
     encode_key,
     read_frame,
 )
+from mindroom.matrix_rtc.call_tools import _sees_screen
 from mindroom.matrix_rtc.focus import SfuGrant
 from mindroom.matrix_rtc.live_desktop import LiveDesktop, delegated_desktop
 from mindroom.matrix_rtc.live_relay import desktop_turn
@@ -1367,3 +1368,29 @@ async def test_a_call_without_background_jobs_reports_none() -> None:
     """The child never waits for jobs the call cannot have."""
     async with child_channel() as channel:
         assert (await channel.agent_options()).jobs_ended is None
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_turn_may_leave_background_jobs() -> None:
+    """A turn of a call nobody shared a view in is not taken for one that sees a screen."""
+    sees_screen: list[bool] = []
+
+    async def respond(_prompt: str | None, _on_tools: object) -> CallAgentResponse:
+        sees_screen.append(_sees_screen())
+        return CallAgentResponse("The light is on.")
+
+    async with proxy_bridge() as (bridge, bridges, _children):
+        await bridge.start_agent(
+            LiveVoiceAgentOptions(
+                get_instructions=AsyncMock(return_value="Be brief."),
+                model="gpt-live-1",
+                api_key="sk-test",
+                voice="marin",
+                respond=respond,
+            ),
+        )
+        options = bridges[0].options
+        assert options is not None
+        assert (await options.respond("Turn on the light.", None)).text == "The light is on."
+
+    assert sees_screen == [False]

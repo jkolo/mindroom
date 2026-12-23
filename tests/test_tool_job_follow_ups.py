@@ -1991,3 +1991,44 @@ async def test_waiting_for_ended_jobs_skips_known_and_cancelled_ones(tmp_path: P
             assert [job.job_id for job in await wait] == ["later"]
     finally:
         await runtime.shutdown()
+
+
+async def test_chats_follow_up_reads_what_a_finished_call_left(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """After the call, one ordinary follow-up in its room collects the job's result and posts it."""
+    bot = _bot(tmp_path)
+    await bot._take_over_replies()
+    unique_room_send_responses(bot.client)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    runtime = await _runner_runtime(bot, tmp_path)
+    admitting = _admitting_bot()
+    principal = bot.journal_principal()
+    admitting.journal_principal.return_value = principal
+    admitting.admit_job_follow_up.side_effect = bot.admit_job_follow_up
+    coordinator = job_coordinator(tmp_path, runtime, admitting)
+    key = replace(_runner_key(bot), thread_id=None)
+    call = replace(_runner_owner(key), session_id=create_call_session_id(key.room_id, None))
+    try:
+        await runtime.set_call_running(str(call.session_id), True)
+        with tool_runtime_context(job_context(tmp_path, call)):
+            await _ended(runtime, "work", BackgroundOutcome("completed", "The sum is 42."), owner=call)
+        await coordinator._admit_follow_ups(runtime)
+        admitting.admit_job_follow_up.assert_not_awaited()
+        await runtime.set_call_running(str(call.session_id), False)
+        await coordinator._admit_follow_ups(runtime)
+        admitted_key, follow_up_id = admitting.admit_job_follow_up.await_args.args
+        assert admitted_key == key
+        event = await principal.load_event(follow_up_id)
+        assert event is not None
+        model = ScriptedModel([calls(tool_call("job", "collect", action="collect")), answer("The sum is 42.")])
+        install_model_providers(monkeypatch, {"default": model})
+        with patch_response_runner_module(typing_indicator=_noop_typing):
+            await runner._run_job_follow_up(event)
+
+        [collected] = [str(m.content) for m in model.requests[1].messages if m.tool_call_id == "collect"]
+        assert "The sum is 42." in collected
+        reply = await principal.replies.for_sources((follow_up_id,))
+        assert reply is not None
+        assert reply.state is rl.ReplyState.COMPLETED
+        assert await runtime.ended_jobs(key) == ()
+    finally:
+        await runtime.shutdown()

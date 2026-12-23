@@ -793,18 +793,6 @@ def _ended_room_key(job: BackgroundJob | None) -> tuple[str, str] | None:
     return (job.owner.recipient, job.owner.room_id)
 
 
-def _is_follow_up_candidate(job: BackgroundJob) -> bool:
-    return (
-        job.status in TERMINAL_STATUSES
-        and job.depth == 0
-        and not job.consumed
-        and not job.is_service
-        and not is_workflow_node_job(job)
-        and job.owner.room_id is not None
-        and job.owner.requester_id is not None
-    )
-
-
 def _active_parent_entries(
     entries: Iterable[_Entry],
     include: Callable[[ParentChannelState], bool],
@@ -1046,6 +1034,18 @@ class ToolJobRuntime:
             return None
         return ConversationKey(recipient, room_id, thread_id, requester_id, job.silent, call)
 
+    def _follow_up_candidate_key(self, job: BackgroundJob | None) -> ConversationKey | None:
+        if (
+            job is None
+            or job.status not in TERMINAL_STATUSES
+            or job.depth != 0
+            or job.consumed
+            or job.is_service
+            or is_workflow_node_job(job)
+        ):
+            return None
+        return self._follow_up_key(job)
+
     @staticmethod
     def _canonical_owner(owner: ToolExecutionIdentity) -> ToolExecutionIdentity:
         return replace(owner, thread_id=owner.resolved_thread_id)
@@ -1129,7 +1129,7 @@ class ToolJobRuntime:
 
     def is_follow_up_candidate(self, job_id: str) -> bool:
         """Return whether *job_id* is still retained as an unconsumed depth-0 terminal candidate."""
-        return (entry := self._entries.get(job_id)) is not None and _is_follow_up_candidate(entry.job)
+        return (entry := self._entries.get(job_id)) is not None and self._follow_up_candidate_key(entry.job) is not None
 
     def awaited_job_ids(self) -> frozenset[str]:
         """Return the jobs whose outcome a call holds the claim on, as the call that started one does until released."""
@@ -1153,10 +1153,7 @@ class ToolJobRuntime:
         self._follow_up_revisions[key] = self._candidate_revision
 
     def _sync_follow_up_candidate(self, entry: _Entry, prev: BackgroundJob | None, job: BackgroundJob | None) -> None:
-        old, new = (
-            None if item is None or not _is_follow_up_candidate(item) else self._follow_up_key(item)
-            for item in (prev, job)
-        )
+        old, new = self._follow_up_candidate_key(prev), self._follow_up_candidate_key(job)
         if old == new:
             if new and prev and job and (prev.status != job.status or prev.source_event_id != job.source_event_id):
                 self._bump_candidate_revision(new)

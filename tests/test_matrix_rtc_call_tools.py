@@ -3149,6 +3149,10 @@ async def test_waiting_call_requests_steer_the_turns_before_them(
     assert any(message.role == "tool" and "42" in str(message.content) for message in replayed)
 
 
+_SLOW_SUM = calls(tool_call("calculate", "sum", action="add", a=20, b=22))
+_QUICK_SUM = calls(tool_call("calculate", "quick", action="add", a=1, b=2))
+
+
 @dataclass
 class _SlowSum:
     """A calculator whose sums wait until released, in a call that keeps background jobs."""
@@ -3177,18 +3181,20 @@ async def _slow_sum_call(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *turns: list[ScriptStep],
+    first: Sequence[list[ScriptStep]] = (_SLOW_SUM,),
     approval_rules: Sequence[ApprovalRuleConfig] = (),
 ) -> AsyncIterator[_SlowSum]:
     started, release = threading.Event(), threading.Event()
 
     def add(_action: str, operation: str, a: float, b: float | None) -> str:
-        started.set()
-        release.wait(10)
         assert b is not None
+        if a == 20:
+            started.set()
+            release.wait(10)
         return json.dumps({"operation": operation, "result": a + b})
 
     monkeypatch.setattr(CalculatorTools, "_calculate_binary", staticmethod(add))
-    model = ScriptedModel([calls(tool_call("calculate", "sum", action="add", a=20, b=22)), *turns])
+    model = ScriptedModel([*first, *turns])
     install_model_providers(monkeypatch, {"default": model})
     runtime_paths = test_runtime_paths(tmp_path)
     config = _ollama_config(runtime_paths, tools=["calculator"], include_default_tools=False, memory_backend="none")
@@ -3304,3 +3310,45 @@ async def test_a_turn_of_a_call_that_shared_a_screen_finishes_its_tools(
             screen_call.reset(token)
         assert call.started.is_set()
         assert not call.runtime.retained_jobs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["new request", "hang-up in a tool", "hang-up in the answer"])
+async def test_only_work_the_turn_never_heard_of_is_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+) -> None:
+    """A call the model has the result of is not reported again, however its turn ends."""
+    answering = asyncio.Event()
+
+    async def keep_answering() -> None:
+        answering.set()
+        await asyncio.Event().wait()
+
+    in_tool = ending != "hang-up in the answer"
+    first = (_QUICK_SUM, _SLOW_SUM if in_tool else [Await(keep_answering)])
+    async with _slow_sum_call(tmp_path, monkeypatch, first=first) as call:
+        assert call.tooling.responder is not None
+        assert call.tooling.close is not None
+        if ending == "new request":
+            assert (await call.hand_off()).superseded
+        else:
+            turn = asyncio.create_task(call.tooling.responder("Add 1 and 2, then 20 and 22", None))
+            await (asyncio.to_thread(call.started.wait, 10) if in_tool else answering.wait())
+            turn.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+        running = [job.job_id for job in call.runtime.live_jobs()]
+        assert len(running) == in_tool
+        await call.tooling.close()
+        call.release.set()
+        for job_id in running:
+            await wait_for_status(call.runtime, job_id, "completed")
+
+        reported = [
+            job.job_id
+            for key in call.runtime.follow_up_candidate_revisions()
+            for job in await call.runtime.ended_jobs(key)
+        ]
+        assert reported == running

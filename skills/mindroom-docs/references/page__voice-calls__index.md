@@ -135,7 +135,8 @@ Delegated turns keep their history while the call lasts, and each new call start
 Delegated turns run one at a time: a new spoken request stops the running turn after its current tool calls, and the next turn handles the new request first and then finishes the earlier work.
 While a delegated turn runs longer than a few seconds, callers can ask what takes so long: Live knows which tools are running, for how long, and how long they usually take, and mentions it on its own about every 30 seconds.
 A tool call that outlasts its turn, or that a new spoken request interrupts, goes on as a [background job](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs): the call goes on meanwhile, and Live tells the caller the result once it is there.
-The jobs of a running call stay out of its room's chat; when the call ends first, the agent reports their results in chat.
+Results of a running call's jobs are told in the call and not posted in its room; when the call ends first, the agent reports them in chat.
+A subagent the call started asks for approvals with cards in the room.
 Native-video profiles, and turns after the caller shared a screen or camera, run their tools inside the turn instead.
 For MatrixRTC calls, Live runs audio in a separate Python process, so a busy MindRoom process does not interrupt the call's audio; expect one extra process per active call, plus one idle process (about 130 MB) that MindRoom starts ahead of the next call so pickup stays fast.
 

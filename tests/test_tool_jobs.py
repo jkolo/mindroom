@@ -1202,7 +1202,7 @@ async def test_conversation_lookup_follows_admission_recovery_and_expiry(tmp_pat
         await runtime.acknowledge_wait("a", waited.claim)
         backdate_job(runtime, "a", datetime.now(UTC) - timedelta(days=31))
         # The conversation lookup skips consumed jobs, so only the index itself shows that expiry removed one.
-        conversation = ("parent", "!room:test", "$root", "@alice:test")
+        conversation = ("parent", "!room:test", "$root", "@alice:test", None)
         assert [entry.job.job_id for entry in runtime._by_conversation.get(conversation, {}).values()] == [
             "a",
             "b",

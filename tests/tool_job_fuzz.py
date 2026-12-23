@@ -23,7 +23,6 @@ from mindroom.tool_jobs.runtime import (
     BackgroundOutcome,
     JobClaim,
     _ended_room_key,
-    _follow_up_candidate_key,
     _parse_saved_job,
 )
 from tests.tool_job_helpers import (
@@ -544,7 +543,7 @@ class JobFuzzRunner:
         assert self.runtime._ended_room_counts == dict(expected_rooms)
         expected_cands: dict[object, set[str]] = {}
         for jid, entry in entries.items():
-            if (cand_key := _follow_up_candidate_key(entry.job)) is not None:
+            if (cand_key := self.runtime._follow_up_candidate_key(entry.job)) is not None:
                 expected_cands.setdefault(cand_key, set()).add(jid)
         assert {k: set(v) for k, v in self.runtime._follow_up_candidates.items()} == expected_cands
         assert set(self.runtime._follow_up_revisions) == set(expected_cands)
