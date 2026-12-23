@@ -38,7 +38,7 @@ from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import publish_error_run_metadata
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import (
-    _FOLLOW_UP_LIMIT,
+    FOLLOW_UP_LIMIT,
     _follow_up_event_id,
     _has_working_jobs_for_conversation,
     follow_up_envelope,
@@ -361,7 +361,7 @@ async def test_has_working_jobs_for_conversation_states(tmp_path: Path) -> None:
 
         # Cancelled and follow-up-capped jobs do not trigger follow-ups.
         await _start_ended(runtime, "cancelled_job", BackgroundOutcome("cancelled"), owner)
-        capped_source = _follow_up_event_id(key, (), _FOLLOW_UP_LIMIT)
+        capped_source = _follow_up_event_id(key, (), FOLLOW_UP_LIMIT)
         await _start_ended(
             runtime,
             "capped_job",

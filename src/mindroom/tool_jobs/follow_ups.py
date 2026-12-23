@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
 
 __all__ = [
+    "FOLLOW_UP_LIMIT",
     "follow_up_envelope",
     "follow_up_event",
     "follow_up_jobs",
@@ -43,7 +44,7 @@ __all__ = [
 ]
 
 # How many follow-ups run in a row in a conversation without a human message; after that, results wait for one.
-_FOLLOW_UP_LIMIT = 20
+FOLLOW_UP_LIMIT = 20
 
 
 def _digest(text: str) -> str:
@@ -188,7 +189,7 @@ def follow_up_jobs(jobs: Sequence[BackgroundJob]) -> tuple[BackgroundJob, ...]:
     human message, without holding back the others.
     """
     return tuple(
-        job for job in jobs if job.status != "cancelled" and _follow_up_streak(job.source_event_id) < _FOLLOW_UP_LIMIT
+        job for job in jobs if job.status != "cancelled" and _follow_up_streak(job.source_event_id) < FOLLOW_UP_LIMIT
     )
 
 
@@ -249,7 +250,7 @@ async def has_working_jobs_for_reply(
 def held_jobs(jobs: Sequence[BackgroundJob]) -> tuple[BackgroundJob, ...]:
     """Return the ended jobs the limit holds for a human message, which `follow_up_jobs` leaves out."""
     return tuple(
-        job for job in jobs if job.status != "cancelled" and _follow_up_streak(job.source_event_id) >= _FOLLOW_UP_LIMIT
+        job for job in jobs if job.status != "cancelled" and _follow_up_streak(job.source_event_id) >= FOLLOW_UP_LIMIT
     )
 
 
@@ -274,7 +275,7 @@ def held_notice(key: ConversationKey, jobs: Sequence[BackgroundJob]) -> tuple[st
         labels = f"{labels}, and {remaining} more"
     text = (
         f"⏸️ {len(jobs)} background {noun} finished while I was paused after "
-        f"{_FOLLOW_UP_LIMIT} automatic follow-ups in a row without a message from you: "
+        f"{FOLLOW_UP_LIMIT} automatic follow-ups in a row without a message from you: "
         f"{labels}. Reply here to let me continue."
     )
     return _follow_up_event_id(key, jobs, 0), text

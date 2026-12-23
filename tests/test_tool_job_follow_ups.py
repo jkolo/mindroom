@@ -56,7 +56,7 @@ from mindroom.tool_jobs.client_cancel import JobCancelRequest, cancel_jobs_comma
 from mindroom.tool_jobs.conversation import current_source_turn
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import (
-    _FOLLOW_UP_LIMIT,
+    FOLLOW_UP_LIMIT,
     _follow_up_event_id,
     _follow_up_streak,
     follow_up_envelope,
@@ -251,7 +251,7 @@ async def test_services_never_enter_follow_up_or_held_queue(
 
     with monkeypatch.context() as patch_save:
         intercept_job_saves(patch_save, before=lose_outcome)
-        for streak in (0, _FOLLOW_UP_LIMIT):
+        for streak in (0, FOLLOW_UP_LIMIT):
             await _ended(
                 runtime,
                 f"service-{streak}",
@@ -375,7 +375,7 @@ async def test_silent_follow_ups_stop_at_the_limit_without_posting_a_held_notice
                 runtime,
                 "capped_silent",
                 BackgroundOutcome("completed", "a"),
-                source_event_id=_follow_up_event_id(key, [], _FOLLOW_UP_LIMIT),
+                source_event_id=_follow_up_event_id(key, [], FOLLOW_UP_LIMIT),
                 source_kind=SILENT_SCHEDULE_SOURCE_KIND,
             )
             await coordinator._admit_follow_ups(runtime)
@@ -411,12 +411,12 @@ async def test_follow_ups_stop_after_twenty_in_a_row_without_a_human_message(tmp
     owner = job_owner()
     key = _key(owner)
     try:
-        last = _follow_up_event_id(key, [], _FOLLOW_UP_LIMIT)
+        last = _follow_up_event_id(key, [], FOLLOW_UP_LIMIT)
         await _ended(runtime, "from_the_last", BackgroundOutcome("completed", "a"), source_event_id=last)
         await coordinator._admit_follow_ups(runtime)
         bot.admit_job_follow_up.assert_not_awaited()
 
-        before = _follow_up_event_id(key, [], _FOLLOW_UP_LIMIT - 1)
+        before = _follow_up_event_id(key, [], FOLLOW_UP_LIMIT - 1)
         other = replace(owner, requester_id="@bob:example.org")
         await _ended(
             runtime,
@@ -437,7 +437,7 @@ async def test_follow_ups_stop_after_twenty_in_a_row_without_a_human_message(tmp
             call.args[0].requester_id: _follow_up_streak(call.args[1])
             for call in bot.admit_job_follow_up.await_args_list
         }
-        assert streaks == {"@bob:example.org": _FOLLOW_UP_LIMIT, "@carol:example.org": 1}
+        assert streaks == {"@bob:example.org": FOLLOW_UP_LIMIT, "@carol:example.org": 1}
     finally:
         await runtime.shutdown()
 
@@ -477,7 +477,7 @@ async def test_a_capped_job_does_not_hold_back_a_later_one(tmp_path: Path) -> No
     bot.journal_principal = MagicMock(return_value=principal)
     key = _key(job_owner())
     try:
-        last = _follow_up_event_id(key, [], _FOLLOW_UP_LIMIT)
+        last = _follow_up_event_id(key, [], FOLLOW_UP_LIMIT)
         await _ended(runtime, "capped", BackgroundOutcome("completed", "a"), source_event_id=last)
         await _ended(runtime, "fresh", BackgroundOutcome("completed", "b"), source_event_id="$human")
         await coordinator._admit_follow_ups(runtime)
@@ -498,7 +498,7 @@ async def test_jobs_the_limit_holds_get_one_notice_of_the_agent(tmp_path: Path) 
     bot = _admitting_bot()
     coordinator = job_coordinator(tmp_path, runtime, bot)
     key = _key(job_owner())
-    last = _follow_up_event_id(key, [], _FOLLOW_UP_LIMIT)
+    last = _follow_up_event_id(key, [], FOLLOW_UP_LIMIT)
     try:
         with patch(_SEND, AsyncMock()) as send:
             await _ended(
@@ -545,7 +545,7 @@ async def test_a_room_level_hold_is_a_conversation_notice(tmp_path: Path) -> Non
     bot = _admitting_bot()
     coordinator = job_coordinator(tmp_path, runtime, bot)
     owner = replace(job_owner(), resolved_thread_id=None)
-    last = _follow_up_event_id(_key(owner), [], _FOLLOW_UP_LIMIT)
+    last = _follow_up_event_id(_key(owner), [], FOLLOW_UP_LIMIT)
     try:
         with patch(_SEND, AsyncMock()) as send:
             for job_id in ("capped_a", "capped_b"):
@@ -576,7 +576,7 @@ async def test_a_job_the_requester_may_not_access_does_not_hide_the_notice(tmp_p
             await coordinator._admit_follow_ups(runtime)
             bot.admit_job_follow_up.assert_awaited_once()
             allowed = False
-            last = _follow_up_event_id(key, [], _FOLLOW_UP_LIMIT)
+            last = _follow_up_event_id(key, [], FOLLOW_UP_LIMIT)
             await _ended(runtime, "capped", BackgroundOutcome("completed", "a"), source_event_id=last)
             await coordinator._admit_follow_ups(runtime)
             await coordinator._admit_follow_ups(runtime)
@@ -592,7 +592,7 @@ async def test_a_notice_is_not_sent_again_after_its_jobs_were_out_of_reach_for_a
     runtime = await tool_job_runtime(tmp_path, grant=lambda job: "denied" if job.job_id in denied else "allowed")
     bot = _admitting_bot()
     coordinator = job_coordinator(tmp_path, runtime, bot)
-    last = _follow_up_event_id(_key(job_owner()), [], _FOLLOW_UP_LIMIT)
+    last = _follow_up_event_id(_key(job_owner()), [], FOLLOW_UP_LIMIT)
     try:
         with patch(_SEND, AsyncMock()) as send:
             await _ended(runtime, "capped", BackgroundOutcome("completed", "a"), source_event_id=last)
@@ -620,7 +620,7 @@ async def test_a_human_reply_collects_held_jobs_and_ends_their_notice(tmp_path: 
                 runtime,
                 "capped",
                 BackgroundOutcome("completed", "a"),
-                source_event_id=_follow_up_event_id(key, [], _FOLLOW_UP_LIMIT),
+                source_event_id=_follow_up_event_id(key, [], FOLLOW_UP_LIMIT),
             )
             await coordinator._admit_follow_ups(runtime)
             send.assert_awaited_once()
@@ -643,9 +643,9 @@ async def test_no_notice_while_a_follow_up_reports_the_jobs(tmp_path: Path) -> N
     key = _key(job_owner())
     try:
         with patch(_SEND, AsyncMock()) as send:
-            before = _follow_up_event_id(key, [], _FOLLOW_UP_LIMIT - 1)
+            before = _follow_up_event_id(key, [], FOLLOW_UP_LIMIT - 1)
             await _ended(runtime, "below", BackgroundOutcome("completed", "a"), source_event_id=before)
-            last = _follow_up_event_id(key, [], _FOLLOW_UP_LIMIT)
+            last = _follow_up_event_id(key, [], FOLLOW_UP_LIMIT)
             await _ended(runtime, "capped", BackgroundOutcome("completed", "b"), source_event_id=last)
             await coordinator._admit_follow_ups(runtime)
             bot.admit_job_follow_up.assert_awaited_once()
@@ -920,7 +920,7 @@ async def test_a_follow_up_runs_a_model_turn_that_posts_its_reply(
         await runtime.shutdown()
 
 
-@pytest.mark.parametrize("streak", [0, _FOLLOW_UP_LIMIT], ids=["ordinary", "capped"])
+@pytest.mark.parametrize("streak", [0, FOLLOW_UP_LIMIT], ids=["ordinary", "capped"])
 async def test_follow_up_inherits_provenance_from_unread_parent_update(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1174,7 +1174,7 @@ async def test_an_open_reply_holds_its_ended_jobs_until_it_ends(  # noqa: PLR091
     principal = bot.journal_principal()
     admitting = _admitting_bot()
     admitting.journal_principal.return_value = principal
-    source = _follow_up_event_id(key, [], _FOLLOW_UP_LIMIT) if capped else "$human"
+    source = _follow_up_event_id(key, [], FOLLOW_UP_LIMIT) if capped else "$human"
     if capped:
         await _follow_up(principal, key, source)
     else:
@@ -1361,7 +1361,7 @@ async def test_a_follow_up_is_not_due_for_jobs_past_the_limit(tmp_path: Path) ->
             "capped",
             BackgroundOutcome("completed", "done"),
             owner=_runner_owner(key),
-            source_event_id=_follow_up_event_id(key, [], _FOLLOW_UP_LIMIT),
+            source_event_id=_follow_up_event_id(key, [], FOLLOW_UP_LIMIT),
         )
         request = runner._job_follow_up_request(key, "job-follow-up:1")
         assert not await runner._follow_up_due(request)
@@ -1421,7 +1421,7 @@ async def test_a_follow_up_a_restart_cut_short_answers_again(tmp_path: Path, *, 
     ("streak", "status"),
     [
         pytest.param(0, "completed", id="ordinary"),
-        pytest.param(_FOLLOW_UP_LIMIT, "completed", id="capped"),
+        pytest.param(FOLLOW_UP_LIMIT, "completed", id="capped"),
         pytest.param(0, "cancelled", id="cancelled"),
     ],
 )
@@ -1808,7 +1808,7 @@ async def _post_held_jobs(
     if config is not None:
         coordinator.config_provider = lambda: config
     job_owner_id = owner or job_owner()
-    last = _follow_up_event_id(_key(job_owner_id), [], _FOLLOW_UP_LIMIT)
+    last = _follow_up_event_id(_key(job_owner_id), [], FOLLOW_UP_LIMIT)
     try:
         with patch(_SEND, AsyncMock()) as send:
             for job_id, tool_name, title in specs:

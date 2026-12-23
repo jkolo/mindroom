@@ -10,7 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.tool_jobs.conversation_key import ConversationKey
-from mindroom.tool_jobs.follow_ups import follow_up_turn_restrictions
+from mindroom.tool_jobs.follow_ups import FOLLOW_UP_LIMIT, follow_up_turn_restrictions
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.turn_origin import TurnIntent
@@ -21,9 +21,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = ["CallJobs"]
-
-# Reports whose turns keep starting work stop here until the caller speaks again, as chat's follow-ups do.
-_MAX_REPORTS_IN_A_ROW = 20
 
 
 class CallJobs:
@@ -80,7 +77,7 @@ class CallJobs:
         follow-ups are.
         """
         ended = await self._runtime.ended_jobs(self._key, include_cancelled=False)
-        if not ended or self._reports == _MAX_REPORTS_IN_A_ROW:
+        if not ended or self._reports == FOLLOW_UP_LIMIT:
             return None
         self._reports += 1
         return with_derived_turn_restrictions(

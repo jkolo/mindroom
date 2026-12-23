@@ -30,7 +30,7 @@ from mindroom.tool_jobs import publication
 from mindroom.tool_jobs.conversation import unheld_jobs
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import (
-    _FOLLOW_UP_LIMIT,
+    FOLLOW_UP_LIMIT,
     _follow_up_event_id,
     follow_up_jobs,
     held_jobs,
@@ -394,7 +394,7 @@ async def test_staggered_held_notices_skip_unchanged_revalidation(
     sent_notices = AsyncMock(return_value=MagicMock())
     monkeypatch.setattr(coord_module, "send_message_result", sent_notices)
     try:
-        held_src = _follow_up_event_id(key, [], _FOLLOW_UP_LIMIT)
+        held_src = _follow_up_event_id(key, [], FOLLOW_UP_LIMIT)
         await _launch(rt, "h-1", owner, _fast_ok, source_event_id=held_src)
         await wait_for_status(rt, "h-1", "completed")
         await coord._reconcile()
@@ -714,7 +714,7 @@ async def test_follow_up_cache_invalidation_and_external_change_retries(
     monkeypatch.setattr(coord_module, "next_follow_up_id", lambda k, g: (id_c.append(1), o_id(k, g))[1])
     monkeypatch.setattr(coord_module, "held_notice", lambda k, g: (notice_c.append(1), o_notice(k, g))[1])
     try:
-        held_src = _follow_up_event_id(key_b, [], _FOLLOW_UP_LIMIT)
+        held_src = _follow_up_event_id(key_b, [], FOLLOW_UP_LIMIT)
         snaps = [
             _snap("a-1", owners["!ra:t"]),
             _snap("b-held", ob, source_event_id=held_src),
@@ -874,7 +874,7 @@ class _EquivalenceHarness:
         a, r = self.rng.choice(("a1", "a2")), self.rng.choice(("!r1:t", "!r2:t", "!r3:t"))
         t, u = self.rng.choice((None, "$t1", "$t2")), self.rng.choice(("@u1:t", "@u2:t"))
         silent, wf, depth = self.rng.random() < 0.25, self.rng.random() < 0.15, int(self.rng.random() < 0.15)
-        streak = self.rng.choice((0, 0, _FOLLOW_UP_LIMIT - 1, _FOLLOW_UP_LIMIT))
+        streak = self.rng.choice((0, 0, FOLLOW_UP_LIMIT - 1, FOLLOW_UP_LIMIT))
         owner = replace(job_owner(), agent_name=a, room_id=r, thread_id=t, resolved_thread_id=t, requester_id=u)
         src = _follow_up_event_id(ConversationKey(a, r, t, u, silent), [], streak) if streak else "$human"
         ev, status = asyncio.Event(), self.rng.choice(("completed", "failed", "cancelled"))
