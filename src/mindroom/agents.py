@@ -1307,7 +1307,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     config = agent_tools.config
     agent_name = agent_tools.agent_name
     # Only a top-level agent's own calls can become jobs: a nested subagent's run inside its parent's job, a minimal
-    # agent's return to the CLI command that made them, and a voice call's finish inside the call's turn.
+    # agent's return to the CLI command that made them, and those of a call without background jobs finish in its turn.
     sandboxed = worker_sandbox is not None
     calls_as_jobs = (
         background_tool_jobs_enabled(config, runtime_paths)
@@ -2505,8 +2505,8 @@ def create_agent(
         agent_mode: Operating mode frozen by the response owner; standard by default.
         agent_cli_in_shell: Offer `mindroom-agent` inside standard shell commands when the shell can
             reach MindRoom; only callers that bind the response turn to the agent pass True.
-        inline_tools: Whether every tool call finishes inside the turn that made it, as a voice call's and a
-            contact turn's do, so none can become a background job.
+        inline_tools: Whether every tool call finishes inside the turn that made it, as a contact turn's and those of
+            a voice call without background jobs do, so none can become a background job.
         persona: Authored subagent presentation: its authored prompt, which replaces the configured identity, and optional tool, skill, and knowledge base subsets.
         require_persona_tool_routes: Check that the persona's tools are reachable in the final build. An approval
             resume skips this admission check because it cannot reopen the original shell CLI window.

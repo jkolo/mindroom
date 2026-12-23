@@ -49,6 +49,7 @@ from mindroom.event_journal.tool_jobs import (
 )
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
+from mindroom.session_ids import call_chat_session_id
 from mindroom.shell.background_scope import bind_shell_background_scope
 from mindroom.tool_jobs.background_after import validate_wait_seconds
 from mindroom.tool_jobs.control import (
@@ -73,7 +74,7 @@ from mindroom.workflow_constants import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator, Sequence
     from contextlib import AbstractContextManager
 
     from mindroom.constants import RuntimePaths
@@ -184,6 +185,8 @@ type _Cleanup = Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]]
 type _Continues = Callable[[BackgroundJob], bool]
 # A job's current access: proven allowed, proven denied, or still resolving, such as while room membership loads.
 type JobGrant = Literal["allowed", "denied", "pending"]
+# Jobs are kept by their recipient, room, thread, and requester, and by their voice call while it runs.
+type _OwnerBucket = tuple[str, str | None, str | None, str | None, str | None]
 
 
 def validate_source_turn(payload: object, *, allow_missing: bool = False) -> dict[str, Any]:
@@ -784,28 +787,22 @@ def _returned_inline(entry: _Entry) -> bool:
     return entry.job.returned_inline or (entry.claim is not None and entry.claim == entry.inline_claim)
 
 
-def _conversation_key(owner: ToolExecutionIdentity) -> tuple[str, str | None, str | None, str | None]:
-    """A job's recipient, room, resolved thread, and requester."""
-    return (owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id)
-
-
 def _ended_room_key(job: BackgroundJob | None) -> tuple[str, str] | None:
     if job is None or job.status not in TERMINAL_STATUSES or job.owner.room_id is None:
         return None
     return (job.owner.recipient, job.owner.room_id)
 
 
-def _follow_up_candidate_key(job: BackgroundJob | None) -> ConversationKey | None:
-    if (
-        job is None
-        or job.status not in TERMINAL_STATUSES
-        or job.depth != 0
-        or job.consumed
-        or job.is_service
-        or is_workflow_node_job(job)
-    ):
-        return None
-    return _follow_up_key(job)
+def _is_follow_up_candidate(job: BackgroundJob) -> bool:
+    return (
+        job.status in TERMINAL_STATUSES
+        and job.depth == 0
+        and not job.consumed
+        and not job.is_service
+        and not is_workflow_node_job(job)
+        and job.owner.room_id is not None
+        and job.owner.requester_id is not None
+    )
 
 
 def _active_parent_entries(
@@ -823,15 +820,8 @@ def _active_parent_entries(
     )
 
 
-def _follow_up_key(job: BackgroundJob) -> ConversationKey | None:
-    owner = job.owner
-    if owner.room_id is None or owner.requester_id is None:
-        return None
-    return ConversationKey(owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id, job.silent)
-
-
-def _owner_bucket(key: ConversationKey) -> tuple[str, str, str | None, str]:
-    return (key.recipient, key.room_id, key.thread_id, key.requester_id)
+def _key_bucket(key: ConversationKey) -> _OwnerBucket:
+    return (key.recipient, key.room_id, key.thread_id, key.requester_id, key.call)
 
 
 def _report_failed_drain(job_id: str, drain: asyncio.Task[BackgroundJob]) -> None:
@@ -1000,8 +990,9 @@ class ToolJobRuntime:
         self._workflow_cost = workflow_cost
         self._entries: dict[str, _Entry] = {}
         # Conversation lookups read this instead of scanning every entry; `_add_entry` and `_remove_entry` keep it.
-        # Jobs are keyed by their recipient, room, thread, and requester.
-        self._by_conversation: dict[tuple[str, str | None, str | None, str | None], dict[str, _Entry]] = {}
+        self._by_conversation: dict[_OwnerBucket, dict[str, _Entry]] = {}
+        # The sessions of the voice calls running now, whose jobs are kept apart from their conversations' own.
+        self._running_calls: set[str] = set()
         self._live: dict[str, _Entry] = {}
         self._revocation_snapshot: tuple[object, ...] = ()
         self._revocation_epoch = object()
@@ -1025,6 +1016,35 @@ class ToolJobRuntime:
         """Pulse waiters when a terminal record may have become available to announce."""
         self._endings.set()
         self._endings = asyncio.Event()
+
+    def running_call(self, session_id: str | None) -> str | None:
+        """Return the session if it is a voice call's that runs now."""
+        return session_id if session_id in self._running_calls else None
+
+    async def set_call_running(self, session_id: str, running: bool) -> None:
+        """Keep a voice call's jobs to the call while it runs, and hand them to its conversation's chat once it ends."""
+
+        async def rekey() -> None:
+            async with self._lock:
+                entries = [entry for entry in self._entries.values() if entry.job.owner.session_id == session_id]
+                for entry in entries:
+                    self._remove_entry(entry.job.job_id)
+                (self._running_calls.add if running else self._running_calls.discard)(session_id)
+                for entry in entries:
+                    self._add_entry(entry)
+            self.changed.set()
+
+        await run_coroutine_until_complete(rekey())
+
+    def _owner_bucket(self, owner: ToolExecutionIdentity) -> _OwnerBucket:
+        call = self.running_call(owner.session_id)
+        return (owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id, call)
+
+    def _follow_up_key(self, job: BackgroundJob) -> ConversationKey | None:
+        recipient, room_id, thread_id, requester_id, call = self._owner_bucket(job.owner)
+        if room_id is None or requester_id is None:
+            return None
+        return ConversationKey(recipient, room_id, thread_id, requester_id, job.silent, call)
 
     @staticmethod
     def _canonical_owner(owner: ToolExecutionIdentity) -> ToolExecutionIdentity:
@@ -1109,7 +1129,7 @@ class ToolJobRuntime:
 
     def is_follow_up_candidate(self, job_id: str) -> bool:
         """Return whether *job_id* is still retained as an unconsumed depth-0 terminal candidate."""
-        return (entry := self._entries.get(job_id)) is not None and _follow_up_candidate_key(entry.job) is not None
+        return (entry := self._entries.get(job_id)) is not None and _is_follow_up_candidate(entry.job)
 
     def awaited_job_ids(self) -> frozenset[str]:
         """Return the jobs whose outcome a call holds the claim on, as the call that started one does until released."""
@@ -1133,7 +1153,10 @@ class ToolJobRuntime:
         self._follow_up_revisions[key] = self._candidate_revision
 
     def _sync_follow_up_candidate(self, entry: _Entry, prev: BackgroundJob | None, job: BackgroundJob | None) -> None:
-        old, new = _follow_up_candidate_key(prev), _follow_up_candidate_key(job)
+        old, new = (
+            None if item is None or not _is_follow_up_candidate(item) else self._follow_up_key(item)
+            for item in (prev, job)
+        )
         if old == new:
             if new and prev and job and (prev.status != job.status or prev.source_event_id != job.source_event_id):
                 self._bump_candidate_revision(new)
@@ -1214,17 +1237,17 @@ class ToolJobRuntime:
         return None
 
     def _add_entry(self, entry: _Entry) -> None:
-        """Make an accepted job current and findable by its conversation, which never changes."""
+        """Make an accepted job current and findable by its conversation, which changes only as its call starts or ends."""
         job = entry.job
         self._entries[job.job_id] = entry
-        self._by_conversation.setdefault(_conversation_key(job.owner), {})[job.job_id] = entry
+        self._by_conversation.setdefault(self._owner_bucket(job.owner), {})[job.job_id] = entry
         self._sync_indexes(entry)
         if entry.claim is not None:
             self._claimed.add(job.job_id)
 
     def _remove_entry(self, job_id: str) -> None:
         entry = self._entries.pop(job_id)
-        key = _conversation_key(entry.job.owner)
+        key = self._owner_bucket(entry.job.owner)
         group = self._by_conversation[key]
         del group[job_id]
         if not group:
@@ -1235,15 +1258,16 @@ class ToolJobRuntime:
     def _owns(self, job: BackgroundJob, owner: ToolExecutionIdentity, depth: int) -> bool:
         """Whether a caller owns a job: it made the call, or it is the agent or team that answers in its conversation.
 
-        A team owns the jobs its members start for its replies, so the team that answers collects their outcomes.
+        A team owns the jobs its members start for its replies, so the team that answers collects their outcomes. The
+        jobs of a voice call that ended belong to the chat of its conversation.
         """
         caller = self._canonical_owner(owner)
         if not owner.session_id or job.depth != depth:
             return False
         answers = (
             caller.agent_name == caller.recipient
-            and _conversation_key(job.owner) == _conversation_key(caller)
-            and job.owner.session_id == caller.session_id
+            and self._owner_bucket(job.owner) == self._owner_bucket(caller)
+            and caller.session_id in (job.owner.session_id, call_chat_session_id(job.owner.session_id or ""))
         )
         return job.owner == caller or answers
 
@@ -1275,7 +1299,7 @@ class ToolJobRuntime:
         prefix: str,
     ) -> list[_Entry]:
         """Return visible non-inline hot and cold entries for *(owner, depth)*."""
-        group = self._by_conversation.get(_conversation_key(self._canonical_owner(owner)), {})
+        group = self._by_conversation.get(self._owner_bucket(self._canonical_owner(owner)), {})
         entries = [
             item
             for cid, item in group.items()
@@ -1493,7 +1517,7 @@ class ToolJobRuntime:
 
         A job being cancelled is left out, and so is one whose requester's access is unresolved or gone.
         """
-        entries = self._by_conversation.get(_owner_bucket(key), {})
+        entries = self._by_conversation.get(_key_bucket(key), {})
         return tuple(
             entry.job
             for entry in entries.values()
@@ -1777,7 +1801,7 @@ class ToolJobRuntime:
         include: Callable[[ParentChannelState], bool],
     ) -> tuple[BackgroundJob, ...]:
         async with self._lock:
-            entries = self._by_conversation.get(_owner_bucket(key), {})
+            entries = self._by_conversation.get(_key_bucket(key), {})
             return tuple(
                 [
                     await self._snapshot(entry)
@@ -1803,7 +1827,7 @@ class ToolJobRuntime:
         return {
             key
             for entry in _active_parent_entries(self._live.values(), can_wake_for_blocker)
-            if (key := _follow_up_key(entry.job)) is not None
+            if (key := self._follow_up_key(entry.job)) is not None
         }
 
     async def set_awaiting_approval(
@@ -2076,7 +2100,7 @@ class ToolJobRuntime:
             self._ensure_open()
             if not owner.session_id:
                 return []
-            group = self._by_conversation.get(_conversation_key(owner), {})
+            group = self._by_conversation.get(self._owner_bucket(owner), {})
             hot_ids = set(group)  # Even invisible hot jobs shadow their saved rows.
             for entry in group.values():
                 if _returned_inline(entry) or is_workflow_node_job(entry.job) or not self._visible(entry, owner, depth):
@@ -2572,6 +2596,16 @@ class ToolJobRuntime:
             ]
         return tuple(sorted(ended, key=lambda job: (job.created_at, job.job_id)))
 
+    async def wait_for_ended_jobs(self, key: ConversationKey, known: Collection[str]) -> tuple[BackgroundJob, ...]:
+        """Wait for ended jobs of one conversation that nobody read, stopped, or named in ``known``."""
+        while True:
+            # Taken before the read, so a job that ends after it wakes the wait.
+            endings = self._endings
+            jobs = await self.ended_jobs(key, include_cancelled=False)
+            if unknown := tuple(job for job in jobs if job.job_id not in known):
+                return unknown
+            await endings.wait()
+
     async def conversation_working_state(self, key: ConversationKey) -> _ConversationWorkingState:
         """Inspect one conversation's approval, active-job, and unconsumed ended-job state.
 
@@ -2584,7 +2618,7 @@ class ToolJobRuntime:
                 return _ConversationWorkingState()
             has_active = False
             ended: list[BackgroundJob] = []
-            for entry in self._by_conversation.get(_owner_bucket(key), {}).values():
+            for entry in self._by_conversation.get(_key_bucket(key), {}).values():
                 if entry.job.silent != key.silent:
                     continue
                 status = entry.job.status
@@ -2610,7 +2644,7 @@ class ToolJobRuntime:
                 and not is_workflow_node_job(entry.job)
                 and self._grant(entry.job) == "allowed"
                 and job_visible_to_current_follow_up(entry.job)
-                for entry in self._by_conversation.get(_owner_bucket(key), {}).values()
+                for entry in self._by_conversation.get(_key_bucket(key), {}).values()
             )
 
     async def expire_ended(

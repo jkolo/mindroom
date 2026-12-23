@@ -1329,3 +1329,41 @@ async def test_new_speech_after_ipc_revokes_only_the_previous_in_flight_image(tm
         assert (await asyncio.wait_for(task, 5)).text == "voice survived"
         assert bridge.current_screen_share() == share
         assert (await newer("new", None)).text == "current"
+
+
+@pytest.mark.asyncio
+async def test_an_ended_job_makes_the_child_ask_for_a_report() -> None:
+    """The child learns that a job ended, and its report request reaches the responder without a prompt."""
+    ended: asyncio.Queue[None] = asyncio.Queue()
+    prompts: list[str | None] = []
+
+    async def respond(prompt: str | None, _on_tools: object) -> CallAgentResponse:
+        prompts.append(prompt)
+        return CallAgentResponse("The sum is 42.")
+
+    async with proxy_bridge() as (bridge, bridges, _children):
+        await bridge.start_agent(
+            LiveVoiceAgentOptions(
+                get_instructions=AsyncMock(return_value="Be brief."),
+                model="gpt-live-1",
+                api_key="sk-test",
+                voice="marin",
+                respond=respond,
+                jobs_ended=ended.get,
+            ),
+        )
+        options = bridges[0].options
+        assert options is not None
+        assert options.jobs_ended is not None
+        ended.put_nowait(None)
+        await asyncio.wait_for(options.jobs_ended(), 5)
+        assert (await options.respond(None, None)).text == "The sum is 42."
+
+    assert prompts == [None]
+
+
+@pytest.mark.asyncio
+async def test_a_call_without_background_jobs_reports_none() -> None:
+    """The child never waits for jobs the call cannot have."""
+    async with child_channel() as channel:
+        assert (await channel.agent_options()).jobs_ended is None

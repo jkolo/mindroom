@@ -615,8 +615,8 @@ def _agent_loop_hooks(
             prompt_id=execution.turn.prompt.id,
             lifecycle=ctx.compaction_lifecycle,
             turn_recorder=run_context.turn_recorder,
-            # A voice call's turn, and a contact's, finishes its calls inside the turn and is never replayed.
-            checkpoints=not ctx.inline_tools,
+            # A voice call's turn, and a contact's, is never replayed.
+            checkpoints=ctx.checkpoints and not ctx.inline_tools,
             memory_copy=prepared.memory_copy,
             history_inputs=execution.prepared_history.resolved_inputs,
             allow_tool_output_pruning=execution.prepared_history.allow_tool_output_pruning,

@@ -45,6 +45,7 @@ from mindroom.matrix_content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import is_human_requester_id
+from mindroom.session_ids import call_chat_session_id
 from mindroom.session_storage.checkpoint import retry_checkpoint_read
 from mindroom.tool_jobs.approvals import end_tool_call_approval, prune_job_approvals
 from mindroom.tool_jobs.authorization import locally_allowed, toolkit_offered
@@ -859,10 +860,11 @@ class ToolJobRuntimeCoordinator:
             self._sent_notice_revisions.clear()
             self._follow_up_known_runtime = runtime
         due: set[str] = set()
-        blocker_keys = runtime.blocker_follow_up_candidate_keys()
+        blocker_keys = {key for key in runtime.blocker_follow_up_candidate_keys() if key.call is None}
         ended_follow_ups: dict[ConversationKey, str] = {}
         holds: dict[str, dict[str, bool]] = {}
-        revisions = runtime.follow_up_candidate_revisions()
+        # A running voice call tells its caller itself what its jobs found.
+        revisions = {key: at for key, at in runtime.follow_up_candidate_revisions().items() if key.call is None}
         for key in sorted(revisions, key=_key_order):
             revision = revisions[key]
             # Jobs an admitted follow-up or a sent notice already reports need no access check again.
@@ -981,7 +983,8 @@ class ToolJobRuntimeCoordinator:
                 return False
             if source is None:
                 # A control-resumed workflow job has no chat turn that could replay it; the run records its job_id.
-                return job.kind == "workflow"
+                # Neither has a voice call's job, whose turns are never replayed.
+                return job.kind == "workflow" or call_chat_session_id(job.owner.session_id or "") is not None
             # The turn that started the job may still need its outcome to recover.
             key = (entity, source)
             if key not in finished:

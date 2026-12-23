@@ -67,6 +67,7 @@ from mindroom.llm.provider import Capabilities, ModelIdentity, TokenCounter
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import HelperUsage, MessageMetrics, ModelMetrics, RequestUsage, RunMetrics, VoiceDuration
 from mindroom.logging_config import get_logger
+from mindroom.matrix_rtc.call_jobs import CallJobs
 from mindroom.matrix_rtc.call_progress import call_progress
 from mindroom.matrix_rtc.follow_up import CallFollowUp
 from mindroom.matrix_rtc.live_control import live_control_turn
@@ -90,6 +91,7 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.types import ConversationSession
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
+from mindroom.tool_jobs.control import pending_human_messages_context
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system.invocation import CallResult, ToolCallContext, client_tool_result, run_tool_call
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -383,13 +385,14 @@ class CallAgentTooling:
     tools: tuple[Any, ...]
     instructions: str
     execution_identity: ToolExecutionIdentity
-    responder: Callable[[str, Callable[[list[str]], None] | None], Awaitable[CallAgentResponse]] | None = None
+    responder: Callable[[str | None, Callable[[list[str]], None] | None], Awaitable[CallAgentResponse]] | None = None
     finalize_spoken_response: Callable[[str | None, str, bool], Awaitable[None] | None] | None = None
     close: Callable[[], Awaitable[None]] | None = None
     get_system_prompt: Callable[[], Awaitable[str]] | None = None
     matrix_message_available: bool = False
     screen_available: Callable[[], bool | None] | None = None
     on_follow_up_waiting: Callable[[bool], None] | None = None
+    jobs_ended: Callable[[], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -513,6 +516,7 @@ class _CallAgentCache:
     active_model_name: str | None
     instructions_room_id: str | None = None
     extra_toolkits: tuple[AdaptedToolkit, ...] = ()
+    background_jobs: bool = False
     build: tuple[AgentBuild, frozenset[str]] | None = None
     knowledge_identity: tuple[int, ...] = ()
     ai_tag_cap: frozenset[str] | None = None
@@ -598,7 +602,7 @@ class _CallAgentCache:
 
         config = self.context.current_config
         # Build the same tools and system prompt as text chat, less its Markdown output format, which a call speaks,
-        # and the background-job guidance, which its calls cannot use: they all finish inside the call's turn.
+        # and, unless the call keeps background jobs, their guidance: its calls all finish inside its turns.
         # The shell's mindroom-agent CLI stays off: call turns answer no inbound message to own it.
         build = create_agent(
             self.agent_name,
@@ -616,7 +620,7 @@ class _CallAgentCache:
             refresh_scheduler=refresh_scheduler,
             supports_native_tool_approval=True,
             eager_deferred_tools=True,
-            inline_tools=True,
+            inline_tools=not self.background_jobs,
             owns_run_tools=False,
             delegation_executor=DelegationExecutor(
                 run_child=run_delegated_child_response,
@@ -655,10 +659,12 @@ async def build_call_tools(
     set_speaking_rate: Callable[[float], None] | None = None,
     speaking_rate_bounds: tuple[float, float] = REALTIME_SPEAKING_RATE_BOUNDS,
     initial_speaking_rate: float = 1.0,
+    background_jobs: bool = False,
 ) -> CallAgentTooling:
     """Materialize the agent for the selected voice backend.
 
     ``origin_brief`` renders the call's origin for the responder, sized as the responder's model counts tokens.
+    ``background_jobs`` lets the responder's long tool calls outlive its turns, for a backend that reports their ends.
     """
     session_id = session_id or create_session_id(room_id, None)
     scope = ModelScope(entity=agent_name, room_id=room_id, thread_id=thread_id, explicit=active_model_name)
@@ -716,6 +722,7 @@ async def build_call_tools(
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
         )
+        jobs = CallJobs.build(context) if background_jobs else None
         agent_cache = _CallAgentCache(
             agent_name=agent_name,
             config=config,
@@ -724,11 +731,13 @@ async def build_call_tools(
             active_model_name=active_model_name,
             instructions_room_id=resolved_instructions_room_id,
             extra_toolkits=(speaking_rate_toolkit,) if speaking_rate_toolkit is not None else (),
+            background_jobs=jobs is not None,
         )
         follow_up = CallFollowUp()
         responder = functools.partial(
             _run_call_agent,
             follow_up=follow_up,
+            jobs=jobs,
             agent_name=agent_name,
             config=config,
             runtime_paths=runtime_paths,
@@ -751,9 +760,10 @@ async def build_call_tools(
             execution_identity=execution_identity,
             responder=responder,
             finalize_spoken_response=response_tracker.finalize if reconcile_spoken_response else None,
-            close=response_tracker.wait_for_settlements,
+            close=functools.partial(_close_responder, response_tracker, jobs),
             get_system_prompt=agent_cache.get_system_prompt,
             on_follow_up_waiting=follow_up.set_waiting,
+            jobs_ended=None if jobs is None else jobs.wait_for_ended,
             screen_available=lambda: (
                 agent_cache.build[0].spec.model.capabilities.live_screen
                 if agent_cache.build is not None and agent_cache.active_model_name == requested_model_name
@@ -886,8 +896,16 @@ class _CallConnections:
                 await close_toolkits(self._closes)
 
 
+async def _close_responder(response_tracker: _CallResponseTracker, jobs: CallJobs | None) -> None:
+    try:
+        await response_tracker.wait_for_settlements()
+    finally:
+        if jobs is not None:
+            await jobs.close()
+
+
 async def _run_call_agent(
-    transcript: str,
+    transcript: str | None,
     on_tools_executed: Callable[[list[str]], None] | None = None,
     *,
     agent_name: str,
@@ -904,15 +922,30 @@ async def _run_call_agent(
     active_model_name: str | None,
     authorize_operation: _CallAuthorizationGuard,
     follow_up: CallFollowUp,
+    jobs: CallJobs | None = None,
     reconcile_spoken_response: bool = True,
     instructions_room_id: str | None = None,
 ) -> CallAgentResponse:
-    """Run one finalized transcript only while its current caller remains authorized."""
+    """Run one finalized transcript, or without one a report of the call's ended background jobs.
+
+    Either runs only while its current caller remains authorized.
+    """
     await response_tracker.wait_for_settlements()
     async with authorize_operation() as authorized:
         if not authorized:
             return CallAgentResponse(text="")
-        with queued_message_signal_context(follow_up) as notice:
+        if jobs is not None:
+            await jobs.open()
+        background_jobs = jobs is not None and (transcript is None or not _sees_screen())
+        if transcript is None:
+            report_context = None if jobs is None else await jobs.report_context(context)
+            if report_context is None:
+                return CallAgentResponse(text="")
+            context = report_context
+            transcript = context.current_config.get_prompt("BACKGROUND_JOBS_FOLLOW_UP_PROMPT")
+        elif jobs is not None:
+            jobs.caller_spoke()
+        with queued_message_signal_context(follow_up) as notice, pending_human_messages_context(follow_up):
             response = await _run_authorized_call_agent(
                 transcript,
                 on_tools_executed,
@@ -930,8 +963,20 @@ async def _run_call_agent(
                 agent_cache=agent_cache,
                 active_model_name=active_model_name,
                 reconcile_spoken_response=reconcile_spoken_response,
+                background_jobs=background_jobs,
             )
         return replace(response, superseded=notice.ended_for_follow_up)
+
+
+def _sees_screen() -> bool:
+    """Whether the turn may act on a live view, which its tool calls must not outlive."""
+    fence = screen_call.get()
+    return (
+        (fence is not None and fence.is_set())
+        or has_screen_context()
+        or delegated_desktop.get() is not None
+        or verified_caller_turn.get()
+    )
 
 
 async def _bind_call_desktop(
@@ -1049,6 +1094,7 @@ async def _run_authorized_call_agent(
     active_model_name: str | None,
     reconcile_spoken_response: bool = True,
     instructions_room_id: str | None = None,
+    background_jobs: bool = False,
 ) -> CallAgentResponse:
     """Run one admitted call transcript through the normal MindRoom agent."""
     from mindroom.ai import ai_response  # noqa: PLC0415 - heavy optional call path
@@ -1110,7 +1156,8 @@ async def _run_authorized_call_agent(
             active_model_name=active_model_name,
             transient_enrichment_items=append_knowledge_availability_enrichment((), knowledge_resolution.unavailable),
             system_enrichment_items=system_enrichment_items,
-            inline_tools=True,
+            inline_tools=not background_jobs,
+            checkpoints=False,
             prompt=transcript,
             show_tool_calls=False,
             execution_identity=context.execution_identity,
@@ -1363,9 +1410,17 @@ def _refuse_text_chat_functions(
         replace(toolkit, functions=tuple(callable_in_a_call(function) for function in toolkit.functions))
         for toolkit in build.spec.toolkits
     )
-    # A call's turns run their tools inline, so job admission runs every call in place; the refusal answers before
-    # the rest of the policy sees the call.
-    build = replace(build, spec=replace(build.spec, toolkits=toolkits), tool_policy=(refuse, *build.tool_policy))
+    # Job admission runs a call it does not know in place, so a refusal never becomes a job; it answers before the
+    # rest of the policy sees the call.
+    actor = build.tool_jobs
+    if actor is not None:
+        actor = replace(actor, tools={name: tool for name, tool in actor.tools.items() if name not in refused})
+    build = replace(
+        build,
+        spec=replace(build.spec, toolkits=toolkits),
+        tool_policy=(refuse, *build.tool_policy),
+        tool_jobs=actor,
+    )
     return build, frozenset(refused)
 
 

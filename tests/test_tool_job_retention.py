@@ -14,18 +14,21 @@ from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.response_sources import ResponseSources
+from mindroom.session_ids import create_call_session_id
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobAccessError
 from mindroom.turn_record import TurnRecord
 from tests.approval_continuation_helpers import approval_continuation
 from tests.reply_span_helpers import paused_for_approval
 from tests.response_runner_helpers import _bot
 from tests.tool_job_helpers import (
+    backdate_job,
     completed_delegation_job,
     lookup,
     saved_jobs,
     saved_payload,
     start_job,
     tool_job_runtime,
+    wait_for_status,
 )
 
 if TYPE_CHECKING:
@@ -149,5 +152,38 @@ async def test_retention_preserves_pending_turns_and_conversation_approvals(
         else:
             saved = await lookup(runtime, "old", owner=owner, depth=0)
             assert await runtime.read_payload(saved) == {"value": "saved result"}
+    finally:
+        await coordinator.stop()
+
+
+@pytest.mark.asyncio
+async def test_retention_deletes_an_old_job_of_a_call(tmp_path: Path) -> None:
+    """A voice call's turns are never replayed, so its job needs no finished source turn to expire."""
+    bot = _bot(tmp_path)
+    runtime = await tool_job_runtime(bot.storage_path)
+    owner = replace(
+        completed_delegation_job().owner,
+        agent_name="general",
+        transport_agent_name=None,
+        session_id=create_call_session_id("!room:localhost", None),
+    )
+    coordinator = ToolJobRuntimeCoordinator(
+        bot.runtime_paths,
+        lambda: bot.config,
+        lambda _: bot,
+        AgentReplyMembershipIndex(),
+        lambda: bot._journal_store,
+    )
+    coordinator._runtime, coordinator._journal = runtime, bot._journal_store
+
+    async def operation() -> BackgroundOutcome:
+        return BackgroundOutcome("completed", "saved result")
+
+    await start_job(runtime, "old", tool_name="tool", depth=0, adapter={}, owner=owner, operation=operation)
+    await wait_for_status(runtime, "old", "completed")
+    backdate_job(runtime, "old", datetime.now(UTC) - timedelta(days=31))
+    try:
+        await coordinator._expire_ended_jobs()
+        assert "old" not in await saved_jobs(bot.storage_path)
     finally:
         await coordinator.stop()

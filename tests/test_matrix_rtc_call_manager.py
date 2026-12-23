@@ -829,6 +829,42 @@ async def test_matrixrtc_membership_advertises_native_video_from_join_profile(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "allowed"),
+    [(_live_config(), True), (_live_config(native_video=True), False), (_cascaded_config(), False), (_config(), False)],
+    ids=["live", "native-video", "cascaded", "realtime"],
+)
+async def test_only_a_live_call_without_native_video_keeps_background_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    config: Config,
+    allowed: bool,
+) -> None:
+    """The other backends cannot report a tool call that outlived its turn."""
+    built: list[object] = []
+
+    async def fake_tools(**kwargs: object) -> CallAgentTooling:
+        built.append(kwargs["background_jobs"])
+        return CallAgentTooling(
+            tools=(),
+            instructions="You are Helper.",
+            execution_identity=_call_execution_identity_from_tool_kwargs(kwargs),
+            responder=AsyncMock(),
+            get_system_prompt=AsyncMock(return_value="You are Helper."),
+        )
+
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", fake_tools)
+    client = _client()
+    client.room_get_state.return_value = _state_response(_remote_member_event())
+    manager = _manager(client, FakeBridge(), tmp_path, config)
+
+    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    await manager.shutdown()
+
+    assert built == [allowed]
+
+
+@pytest.mark.asyncio
 @_BOTH_SDKS
 async def test_caller_on_the_trusted_service_starts_an_encrypted_call_under_either_sdk(
     tmp_path: Path,
@@ -1505,6 +1541,7 @@ async def test_manager_selects_live_backend_with_normal_agent_delegate(  # noqa:
     assert tooling_kwargs["enable_responder"] is True
     assert tooling_kwargs["active_model_name"] == agent_model
     assert tooling_kwargs["reconcile_spoken_response"] is False
+    assert tooling_kwargs["background_jobs"] is True
     # The delegate's own system prompt carries the spoken-answer length and format rules.
     assert tooling_kwargs["voice_instructions"] == _VOICE_STYLE_ADDENDUM
     assert str(tooling_kwargs["session_id"]).startswith(f"{ROOM_ID}:call:")

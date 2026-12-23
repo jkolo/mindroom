@@ -430,7 +430,7 @@ Cards a job posts offer the same [auto-approval for a few minutes](../tool-appro
 A message never counts as an approval, and current permissions are rechecked before a job's call runs.
 Nested managed tools remain part of their accepted outer job rather than starting independent jobs.
 Tools the model provider runs itself never become jobs.
-Tool calls made through `mindroom-agent` inside a shell command or during a voice call never become jobs, and a [minimal-mode](agent-cli.md) reply leaves background results to the agent's next standard reply.
+Tool calls made through `mindroom-agent` inside a shell command never become jobs, and neither do those of a voice call unless it uses the [Live backend](../voice-calls.md); a [minimal-mode](agent-cli.md) reply leaves background results to the agent's next standard reply.
 
 ### Retention and limits
 

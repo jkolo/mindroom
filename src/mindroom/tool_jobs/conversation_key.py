@@ -20,3 +20,5 @@ class ConversationKey:
     requester_id: str
     # Work a silent schedule started is reported silently, so visible replies never hear of it, and the reverse.
     silent: bool
+    # The session of the running voice call that started the work and alone hears of it until the call ends.
+    call: str | None = None

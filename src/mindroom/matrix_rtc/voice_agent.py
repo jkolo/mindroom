@@ -494,7 +494,7 @@ class RealtimeCallUsage:
     responses: tuple[_RealtimeResponseUsage, ...]
 
 
-type _Responder = Callable[[str, Callable[[list[str]], None] | None], Awaitable[CallAgentResponse]]
+type _Responder = Callable[[str | None, Callable[[list[str]], None] | None], Awaitable[CallAgentResponse]]
 #: Receives a note on a running turn, and whether to say it aloud rather than only let the speech model know it.
 type ProgressSink = Callable[[str, bool], None]
 #: Where the running Live delegation wants notes on its agent turn.
@@ -526,6 +526,9 @@ class LiveVoiceAgentOptions:
     on_native_exposure: Callable[[str], None] | None = None
     caller_speech_source: Callable[[], tuple[str, str] | None] | None = None
     on_follow_up_waiting: Callable[[bool], None] | None = None
+    # Set where tool calls may outlive their turn: returns once such a call ended whose result no turn has read.
+    # `respond` without a prompt then reports the result, or nothing when another turn read it meanwhile.
+    jobs_ended: Callable[[], Awaitable[None]] | None = None
 
 
 type CallVoiceAgentOptions = VoiceAgentOptions | CascadedVoiceAgentOptions | LiveVoiceAgentOptions

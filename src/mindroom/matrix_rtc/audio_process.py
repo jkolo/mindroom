@@ -33,7 +33,7 @@ from mindroom.matrix_rtc.screen_share import ScreenConsent, ScreenShare, native_
 from mindroom.matrix_rtc.voice_agent import LiveVoiceAgentOptions, LiveVoiceUsage, turn_progress
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from mindroom.matrix_rtc.focus import SfuGrant
     from mindroom.matrix_rtc.voice_agent import CallVoiceAgentOptions
@@ -195,6 +195,7 @@ class ProcessLiveVoiceBridge:
         self._gone = asyncio.Event()
         self._termination_reported = False
         self._responds: dict[int, asyncio.Task[None]] = {}
+        self._job_watch: asyncio.Task[None] | None = None
         self._usage_saves: asyncio.Task[None] | None = None
         self._unsaved_usage: dict[str, LiveVoiceUsage] = {}
         self._screen = ScreenConsent(self._send)
@@ -393,9 +394,12 @@ class ProcessLiveVoiceBridge:
                 "native_video": options.native_video,
                 "instructions": instructions,
                 "greeting_instructions": options.greeting_instructions,
+                "reports_jobs": options.jobs_ended is not None,
             },
         )
         self._agent_started = True
+        if options.jobs_ended is not None:
+            self._job_watch = asyncio.create_task(self._watch_jobs(options.jobs_ended), name="call_job_watch")
 
     def set_speaking_rate(self, rate: float) -> None:
         """Forward a speaking-rate adjustment to the child's live bridge."""
@@ -430,7 +434,8 @@ class ProcessLiveVoiceBridge:
             self._child.kill()
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._channel, _EXIT_TIMEOUT_S)
-        await asyncio.gather(*self._responds.values(), return_exceptions=True)
+        job_watch = () if self._job_watch is None else (self._job_watch,)
+        await asyncio.gather(*self._responds.values(), *job_watch, return_exceptions=True)
         await self._finish_usage_saves()
         if self._options is not None and self._options.close_responder is not None:
             await self._options.close_responder()
@@ -534,12 +539,18 @@ class ProcessLiveVoiceBridge:
         else:
             _notify(options, message)
 
-    async def _respond(self, request: int, prompt: str, screen_frame: object, desktop: str | None) -> None:
+    async def _watch_jobs(self, jobs_ended: Callable[[], Awaitable[None]]) -> None:
+        """Let the child ask for a report each time a tool call that outlived its turn ends."""
+        while True:
+            await jobs_ended()
+            self._send({"type": "JobsEnded"})
+
+    async def _respond(self, request: int, prompt: str | None, screen_frame: object, desktop: str | None) -> None:
         """Run one delegation in the main process and answer the child."""
         options = self._options
         # The child delegates only after StartAgent, which is sent after the options are set.
         assert options is not None
-        action = native_control_action(prompt) if options.native_video else None
+        action = native_control_action(prompt) if options.native_video and prompt is not None else None
         desktop_turn.set(desktop if not options.native_video or action is not None else None)
         control_action = action if desktop is not None and self.current_desktop_turn() else None
         verified_caller_turn.set(options.native_video)
@@ -551,7 +562,9 @@ class ProcessLiveVoiceBridge:
                 control_action=control_action,
             ) as admitted:
                 del screen_frame
-                allow_desktop = not options.native_video or (control_action is not None and admitted is not None)
+                allow_desktop = prompt is not None and (
+                    not options.native_video or (control_action is not None and admitted is not None)
+                )
                 delegated_desktop.set(self.live_desktop if allow_desktop else None)
                 if admitted is not None and options.on_screen_delegation is not None:
                     options.on_screen_delegation(admitted.device_id)
@@ -633,7 +646,9 @@ class ProcessLiveVoiceBridge:
         return self._close_task is not None or self._termination_reported or self._gone.is_set()
 
     def _cancel_responds(self) -> None:
-        """Cancel running delegations; one already cancelling keeps running its cleanup."""
+        """Cancel running delegations and the watch for ended jobs; one already cancelling keeps running its cleanup."""
+        if self._job_watch is not None:
+            self._job_watch.cancel()
         for respond in self._responds.values():
             if not respond.cancelling():
                 respond.cancel()

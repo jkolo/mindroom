@@ -29,7 +29,7 @@ from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.timing import elapsed_ms_since
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
     from livekit import rtc
     from livekit.agents import Agent, ErrorEvent
@@ -52,7 +52,8 @@ _EMPTY_DELEGATION_RESPONSE = "No response is available from the agent for this r
 _UNFINISHED_REQUEST = (
     "Your previous turn stopped early so this request would not wait. Do this request first, then finish every earlier "
     "request in this call that stopped early and is still unanswered, without repeating completed actions, unless the "
-    "caller changed or cancelled it. Answer all of them. "
+    "caller changed or cancelled it. Work that goes on as a background job continues by itself: neither repeat it nor "
+    "wait for it. Answer all of them. "
 )
 _MISSED_FOLLOW_UP = "That follow-up wasn't run. Please ask again if you still want it."
 _CONTENT_CLOSE_RECOVERY_WINDOW_SECONDS = 5 * 60
@@ -137,6 +138,11 @@ class _LiveDelegationRunner:
         # call order until the SDK sends them, then by the client event ID awaiting acknowledgement.
         self._unsent_chunks: deque[tuple[str, int, int]] = deque()
         self._unacked_chunks: dict[str, tuple[str, int, int]] = {}
+        self._reports = (
+            asyncio.create_task(self._report_jobs(options.jobs_ended), name="call_job_reports")
+            if options.jobs_ended is not None
+            else None
+        )
 
     def user_spoke(self) -> None:
         """Snapshot the speaking share, not pixels; never carry it to a later delegation."""
@@ -323,6 +329,24 @@ class _LiveDelegationRunner:
                     self._options.on_session_error(_DELEGATION_ERROR)
                 self._append_commentary(identifier, [_DELEGATION_ERROR])
 
+    async def _report_jobs(self, jobs_ended: Callable[[], Awaitable[None]]) -> None:
+        """Tell the caller what tool calls that outlived their turn found, one report at a time between requests."""
+        while True:
+            await jobs_ended()
+            async with self._turn(follow_up=False):
+                try:
+                    response = await self._options.respond(None, self._options.on_tools_executed)
+                except Exception as error:
+                    logger.warning(
+                        "call_live_job_report_failed",
+                        error_type=type(error).__name__,
+                        traceback_frames=exception_frames(error),
+                    )
+                    continue
+                self._superseded = self._superseded or response.superseded
+                for chunk in _commentary_chunks(response.text):
+                    self._session.append_commentary(chunk)
+
     def _report_progress(self, task: asyncio.Task[None], delegation_id: str, note: str, speak: bool) -> None:
         """Tell the speech model what a running delegation does, aloud or as quiet context."""
         if self._closed or task.cancelling():
@@ -393,13 +417,15 @@ class _LiveDelegationRunner:
         if self._closed:
             return
         self._closed = True
+        if self._reports is not None:
+            self._reports.cancel()
         self.on_reconnected()
 
     async def aclose(self) -> None:
         """Cancel and settle delegation work before releasing the agent cache."""
         self.stop()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        reports = () if self._reports is None else (self._reports,)
+        await asyncio.gather(*self._tasks, *reports, return_exceptions=True)
 
 
 def _build_live_agent(  # noqa: C901 - SDK class is defined lazily

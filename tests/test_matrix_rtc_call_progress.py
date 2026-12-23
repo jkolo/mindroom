@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict, deque
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
 from mindroom.matrix_rtc import call_progress as progress_module
 from mindroom.matrix_rtc.call_progress import _TurnProgress, call_progress
+from mindroom.tool_system.tool_function import ToolReceiptText
 
 
 class _Clock:
@@ -109,3 +111,17 @@ async def test_a_turn_nobody_follows_is_not_observed() -> None:
     """A cascaded call has no speech model to inform."""
     async with call_progress(None) as on_update:
         assert on_update is None
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_became_a_job_says_nothing_of_the_usual_duration(clock: _Clock) -> None:
+    """A tool call that answered with its background job ended before its work did."""
+    progress = _TurnProgress()
+    for index in range(3):
+        call = _call("shell", str(index))
+        await progress.observe(ToolStarted(call))
+        clock.now += 5
+        await progress.observe(ToolCompleted(replace(call, result=ToolReceiptText("{}"))))
+    await progress.observe(ToolStarted(_call("shell", "now")))
+
+    assert "usually" not in progress.note()

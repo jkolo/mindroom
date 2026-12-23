@@ -49,6 +49,7 @@ from mindroom.response_turn import (
     TurnSinks,
     stream_response_turn,
 )
+from mindroom.session_ids import create_call_session_id, create_session_id
 from mindroom.session_storage.store import ConversationStore
 from mindroom.thread_utils import history_mentioned_user_ids
 from mindroom.tool_jobs.client_cancel import JobCancelRequest, cancel_jobs_command, cancel_room_jobs
@@ -67,6 +68,7 @@ from mindroom.tool_jobs.notices import JobNotices, job_notice_context, turn_star
 from mindroom.tool_jobs.runtime import (
     JOB_TURN_RESTRICTIONS_KEY,
     BackgroundOutcome,
+    JobAccessError,
     JobUnavailableError,
     parent_channel,
     register_background_runtime,
@@ -92,12 +94,14 @@ from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import make_pending_event, message_origin
 from tests.support.turn_mocks import install_model_providers, make_turn_context, patch_response_runner_module
 from tests.tool_job_helpers import (
+    JOB_TEST_TIMEOUT,
     awaiting_approval,
     completed_delegation_job,
     intercept_job_saves,
     job_context,
     job_coordinator,
     job_owner,
+    lookup,
     start_job,
     tool_job_runtime,
     wait_for_status,
@@ -1935,3 +1939,55 @@ async def test_held_notice_mention_policy(tmp_path: Path, case: str) -> None:
         {"user_ids": expected_mentions},
     )
     assert str(content["body"]).startswith(f"{owner.requester_id} ⏸️" if case == "team_human" else "⏸️")
+
+
+async def test_a_running_calls_jobs_stay_with_the_call_until_it_ends(tmp_path: Path) -> None:
+    """Chat neither reports nor reads a running call's jobs, nor the call chat's; the call's go to chat when it ends."""
+    runtime = await tool_job_runtime(tmp_path)
+    bot = _admitting_bot()
+    coordinator = job_coordinator(tmp_path, runtime, bot)
+    chat = job_owner()
+    chat = replace(chat, session_id=create_session_id(str(chat.room_id), chat.resolved_thread_id))
+    call = replace(chat, session_id=create_call_session_id(str(chat.room_id), chat.resolved_thread_id))
+    try:
+        await _ended(runtime, "before", BackgroundOutcome("completed", "b"), owner=call)
+        await runtime.set_call_running(str(call.session_id), True)
+        await _ended(runtime, "during", BackgroundOutcome("completed", "d"), owner=call)
+        in_call = replace(_key(chat), call=call.session_id)
+        assert await runtime.wait_for_ended_jobs(in_call, ()) == await runtime.ended_jobs(in_call)
+        assert {job.job_id for job in await runtime.ended_jobs(in_call)} == {"before", "during"}
+        assert await runtime.ended_jobs(_key(chat)) == ()
+        with pytest.raises(JobAccessError):
+            await lookup(runtime, "during", owner=chat, depth=0)
+        await coordinator._admit_follow_ups(runtime)
+        bot.admit_job_follow_up.assert_not_awaited()
+
+        await _ended(runtime, "chat", BackgroundOutcome("completed", "c"), owner=chat)
+        with pytest.raises(JobAccessError):
+            await lookup(runtime, "chat", owner=call, depth=0)
+
+        await runtime.set_call_running(str(call.session_id), False)
+        assert await runtime.ended_jobs(in_call) == ()
+        assert {job.job_id for job in await runtime.ended_jobs(_key(chat))} == {"before", "during", "chat"}
+        assert (await lookup(runtime, "during", owner=chat, depth=0)).result == "d"
+        await coordinator._admit_follow_ups(runtime)
+        bot.admit_job_follow_up.assert_awaited_once()
+        assert bot.admit_job_follow_up.await_args.args[0] == _key(chat)
+    finally:
+        await runtime.shutdown()
+
+
+async def test_waiting_for_ended_jobs_skips_known_and_cancelled_ones(tmp_path: Path) -> None:
+    """The wait returns for a job that ends later, not for one already announced or stopped."""
+    runtime = await tool_job_runtime(tmp_path)
+    try:
+        await _ended(runtime, "known", BackgroundOutcome("completed", "k"))
+        await _ended(runtime, "stopped", BackgroundOutcome("cancelled", "s"))
+        wait = asyncio.create_task(runtime.wait_for_ended_jobs(_key(job_owner()), {"known"}))
+        await asyncio.sleep(0)
+        assert not wait.done()
+        await _ended(runtime, "later", BackgroundOutcome("completed", "l"))
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            assert [job.job_id for job in await wait] == ["later"]
+    finally:
+        await runtime.shutdown()

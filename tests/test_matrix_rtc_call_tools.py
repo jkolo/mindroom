@@ -9,7 +9,7 @@ import os
 import threading
 import time
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from threading import Event
@@ -33,6 +33,8 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig, ModelPricing
+from mindroom.custom_tools.calculator import CalculatorTools
+from mindroom.desktop.client import screen_call
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner, record_helper_usage
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.context import HookBindings
@@ -62,13 +64,14 @@ from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_runtime
+from mindroom.session_ids import create_call_session_id
 from mindroom.session_storage.store import ConversationStore
 from mindroom.shell.background_scope import ShellBackgroundScope
 from mindroom.thread_models import set_thread_model_override
 from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definitions
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
-from mindroom.tool_jobs.runtime import register_background_runtime
+from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.authoring import passthrough_tool
 from mindroom.tool_system.call_record import recording_tool_calls
@@ -95,20 +98,22 @@ from tests.runtime_fixture_helpers import (
 )
 from tests.support.delivery import delivered_matrix_side_effect
 from tests.support.turn_mocks import install_model_providers
-from tests.tool_job_helpers import tool_job_runtime
+from tests.tool_job_helpers import lookup, tool_job_runtime, wait_for_status
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
     from mindroom.constants import RuntimePaths
     from mindroom.history.interrupted_replay import InterruptedReplaySnapshot
     from mindroom.llm.provider import TokenCounter
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.session_storage.types import ConversationSession
+    from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.invocation import ToolMiddleware, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext, ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from tests.fakes.scripted_model import ScriptStep
 
 AGENT = "helper"
 REQUESTER = "@alice:example.org"
@@ -3142,3 +3147,160 @@ async def test_waiting_call_requests_steer_the_turns_before_them(
     for request in ("Add 20 and 22", "Turn on the light", "Close the curtains"):
         assert any(message.role == "user" and request in str(message.content) for message in replayed)
     assert any(message.role == "tool" and "42" in str(message.content) for message in replayed)
+
+
+@dataclass
+class _SlowSum:
+    """A calculator whose sums wait until released, in a call that keeps background jobs."""
+
+    runtime: ToolJobRuntime
+    tooling: CallAgentTooling
+    model: ScriptedModel
+    owner: ToolExecutionIdentity
+    started: threading.Event
+    release: threading.Event
+
+    async def hand_off(self) -> CallAgentResponse:
+        """Ask for the sum, and speak again while it still runs."""
+        assert self.tooling.responder is not None
+        assert self.tooling.on_follow_up_waiting is not None
+        turn = asyncio.create_task(self.tooling.responder("Add 20 and 22", None))  # type: ignore[arg-type]
+        await asyncio.to_thread(self.started.wait, 10)
+        self.tooling.on_follow_up_waiting(True)
+        response = await turn
+        self.tooling.on_follow_up_waiting(False)
+        return response
+
+
+@asynccontextmanager
+async def _slow_sum_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *turns: list[ScriptStep],
+    approval_rules: Sequence[ApprovalRuleConfig] = (),
+) -> AsyncIterator[_SlowSum]:
+    started, release = threading.Event(), threading.Event()
+
+    def add(_action: str, operation: str, a: float, b: float | None) -> str:
+        started.set()
+        release.wait(10)
+        assert b is not None
+        return json.dumps({"operation": operation, "result": a + b})
+
+    monkeypatch.setattr(CalculatorTools, "_calculate_binary", staticmethod(add))
+    model = ScriptedModel([calls(tool_call("calculate", "sum", action="add", a=20, b=22)), *turns])
+    install_model_providers(monkeypatch, {"default": model})
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(runtime_paths, tools=["calculator"], include_default_tools=False, memory_backend="none")
+    config.tool_approval.rules = list(approval_rules)
+    pin_background_tool_jobs(config, runtime_paths)
+    runtime = await tool_job_runtime(runtime_paths.storage_root)
+    register_background_runtime(runtime_paths, runtime)
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+        session_id=create_call_session_id("!room:example.org", None),
+        enable_responder=True,
+        reconcile_spoken_response=False,
+        background_jobs=True,
+    )
+    assert tooling.close is not None
+    chat = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target()).execution_identity
+    try:
+        async with asyncio.timeout(20):
+            yield _SlowSum(runtime, tooling, model, chat, started, release)
+    finally:
+        release.set()
+        await tooling.close()
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_live_call_reports_a_job_once_and_keeps_it_from_chat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow tool goes on behind the next request, and the call alone hears its result, once."""
+    async with _slow_sum_call(
+        tmp_path,
+        monkeypatch,
+        answer("The light is on."),
+        calls(tool_call("job", "collect", action="collect")),
+        answer("The sum is 42."),
+    ) as call:
+        assert call.tooling.responder is not None
+        assert call.tooling.jobs_ended is not None
+        first = await call.hand_off()
+        light = await call.tooling.responder("Turn on the light", None)
+        [job] = call.runtime.live_jobs()
+        with pytest.raises(JobAccessError):
+            await lookup(call.runtime, job.job_id, owner=call.owner, depth=0)
+
+        call.release.set()
+        await call.tooling.jobs_ended()
+        assert all(key.call is not None for key in call.runtime.follow_up_candidate_revisions())
+        report = await call.tooling.responder(None, None)
+        again = await call.tooling.responder(None, None)
+
+    assert (first.text, first.superseded) == ("", True)
+    assert light.text == "The light is on."
+    assert report.text == "The sum is 42."
+    assert again.text == ""
+    collected = call.model.requests[-1].messages
+    assert any(message.role == "tool" and "42" in str(message.content) for message in collected)
+    assert not call.runtime.follow_up_candidate_revisions()
+
+
+@pytest.mark.asyncio
+async def test_chat_takes_over_a_job_the_call_left_running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hanging up neither stops a job nor loses its result."""
+    async with _slow_sum_call(tmp_path, monkeypatch) as call:
+        await call.hand_off()
+        [job] = call.runtime.live_jobs()
+        assert call.tooling.close is not None
+        await call.tooling.close()
+        call.release.set()
+        await wait_for_status(call.runtime, job.job_id, "completed")
+
+        [key] = call.runtime.follow_up_candidate_revisions()
+        assert key.call is None
+        assert [ended.job_id for ended in await call.runtime.ended_jobs(key)] == [job.job_id]
+        assert (await lookup(call.runtime, job.job_id, owner=call.owner, depth=0)).status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_tool_a_call_refuses_never_becomes_a_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tool that needs an approval in chat is refused in place."""
+    gated = [ApprovalRuleConfig(match="calculate", action="require_approval")]
+    async with _slow_sum_call(tmp_path, monkeypatch, answer("Ask me in chat."), approval_rules=gated) as call:
+        assert call.tooling.responder is not None
+        assert (await call.tooling.responder("Add 20 and 22", None)).text == "Ask me in chat."
+        assert not call.started.is_set()
+        assert not call.runtime.retained_jobs()
+    [refusal] = [message for message in call.model.requests[-1].messages if message.role == "tool"]
+    assert refusal.content == _TEXT_CHAT_REQUIRED_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_a_turn_of_a_call_that_shared_a_screen_finishes_its_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool call never outlives a turn that may act on what the caller shows."""
+    shared = asyncio.Event()
+    shared.set()
+    async with _slow_sum_call(tmp_path, monkeypatch, answer("The sum is 42.")) as call:
+        assert call.tooling.responder is not None
+        call.release.set()
+        token = screen_call.set(shared)
+        try:
+            assert (await call.tooling.responder("Add 20 and 22", None)).text == "The sum is 42."
+        finally:
+            screen_call.reset(token)
+        assert call.started.is_set()
+        assert not call.runtime.retained_jobs()

@@ -758,3 +758,68 @@ async def test_capture_boundary_preserves_accepted_voice_and_retires_only_bound_
     snapshot.assert_not_awaited()
     assert sink.results == [("The next train is at nine.", "voice")]
     await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ended_jobs_are_reported_between_requests_outside_any_delegation() -> None:
+    """A report waits for the running request, is said on its own, and stays silent when there is nothing to say."""
+    ended: asyncio.Queue[None] = asyncio.Queue()
+    reports = iter([CallAgentResponse("The sum is 42."), CallAgentResponse(""), RuntimeError("no model")])
+    answered = asyncio.Event()
+    turns: asyncio.Queue[str] = asyncio.Queue()
+
+    async def respond(prompt: str | None, _on_tools: object) -> CallAgentResponse:
+        turns.put_nowait("report" if prompt is None else "request")
+        if prompt is not None:
+            await answered.wait()
+            return CallAgentResponse("The light is on.")
+        report = next(reports)
+        if isinstance(report, Exception):
+            raise report
+        return report
+
+    sink = CommentarySink()
+    runner = _LiveDelegationRunner(_options(respond, jobs_ended=ended.get), cast("GPTLiveSession", sink))
+    async with asyncio.timeout(5):
+        runner.submit(GPTLiveDelegation("one", "Turn on the light."), ChatContext.empty())
+        assert await turns.get() == "request"
+        for _ in range(3):
+            ended.put_nowait(None)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert turns.empty()
+        answered.set()
+        assert [await turns.get() for _ in range(3)] == ["report"] * 3
+        runner.submit(GPTLiveDelegation("two", "Turn it off."), ChatContext.empty())
+        await asyncio.gather(*runner._tasks)
+        await runner.aclose()
+
+    assert sink.results == [("The light is on.", "one"), ("The sum is 42.", None), ("The light is on.", "two")]
+
+
+@pytest.mark.asyncio
+async def test_a_request_during_a_report_steers_it_and_finishes_its_work() -> None:
+    """The caller never waits for a report, and the next request learns that it stopped early."""
+    ended: asyncio.Queue[None] = asyncio.Queue()
+    waiting = asyncio.Event()
+    prompts: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def respond(prompt: str | None, _on_tools: object) -> CallAgentResponse:
+        prompts.put_nowait(prompt)
+        if prompt is not None:
+            return CallAgentResponse("The light is on, and the sum is 42.")
+        await waiting.wait()
+        return CallAgentResponse("", superseded=True)
+
+    runner = _LiveDelegationRunner(
+        _options(respond, jobs_ended=ended.get, on_follow_up_waiting=lambda waits: waits and waiting.set()),
+        cast("GPTLiveSession", CommentarySink()),
+    )
+    async with asyncio.timeout(5):
+        ended.put_nowait(None)
+        assert await prompts.get() is None
+        runner.submit(GPTLiveDelegation("one", "Turn on the light."), ChatContext.empty())
+        await asyncio.gather(*runner._tasks)
+        await runner.aclose()
+
+    assert "Your previous turn stopped early" in str(prompts.get_nowait())

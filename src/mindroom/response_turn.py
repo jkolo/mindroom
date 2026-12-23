@@ -407,9 +407,11 @@ class ResponseTurnContext:
     system_enrichment_items: tuple[EnrichmentItem, ...] = ()
     allow_no_report_response: bool = False
     background_tool_jobs: bool = False
-    # Set for a voice call's turn, where no reply owns its calls' outcomes afterwards, and for a contact turn, whose
-    # jobs would be published to the other side: their calls finish inside the turn.
+    # Set for a voice call's turn when the call reports no outcomes afterwards, and for a contact turn, whose jobs would
+    # be published to the other side: their calls finish inside the turn.
     inline_tools: bool = False
+    # Off for a voice call's turn, which is never replayed.
+    checkpoints: bool = True
     participation: ParticipationGate | None = None
     # Set only for scheduled fires that carry a history limit; identifies the
     # prompt-owning event while capping this turn without changing authored config.

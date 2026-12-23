@@ -19,7 +19,6 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
-from uuid import uuid4
 from weakref import WeakSet, WeakValueDictionary
 
 import aiohttp
@@ -101,7 +100,7 @@ from mindroom.response_admission import (
     ResponseAdmissionGate,
     ResponseAdmissionRefusedError,
 )
-from mindroom.session_ids import create_session_id
+from mindroom.session_ids import create_call_session_id, create_session_id
 from mindroom.timing import elapsed_ms_between
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import load_o200k, openai_model_counter
@@ -602,7 +601,7 @@ class _RoomCall:
 
     def start_logical_call(self, requester_id: str) -> _LogicalCallState:
         """Create the state shared by every media attempt for one caller presence."""
-        session_id = f"{create_session_id(self.room.room_id, None)}:call:{uuid4().hex}"
+        session_id = create_call_session_id(self.room.room_id, None)
         self.logical_call = _LogicalCallState(requester_id, session_id, self.room.encrypted)
         return self.logical_call
 
@@ -886,7 +885,7 @@ class CallManager:
         self._require_ws_admission()
         if self.is_busy_for(requester_id, room_id):
             raise CallBusyError
-        session_id = f"{create_session_id(room_id, thread_id)}:call:{uuid4().hex}"
+        session_id = create_call_session_id(room_id, thread_id)
         logical = _LogicalCallState(requester_id, session_id)
         call = self._ws_calls[room_id] = _WsCall(logical, bridge, end, self._call_config)
         call.starting = asyncio.create_task(self._start_ws_call(room_id, thread_id, call))
@@ -2728,6 +2727,8 @@ class CallManager:
             voice_instructions=_VOICE_STYLE_ADDENDUM if enable_responder else None,
             active_model_name=active_model_name,
             reconcile_spoken_response=call_config.backend != "live",
+            # A native-video call authorizes each action by the caller words that asked for it, which a report has none of.
+            background_jobs=call_config.backend == "live" and (direct or not call_config.native_video),
             origin_brief=partial(self._call_context_text, origin_context) if enable_responder else None,
             handoff_note=(
                 build_call_handoff_note(origin, agent_name=self._agent_name, direct=direct)
@@ -2898,6 +2899,7 @@ class CallManager:
                 screen_available=tooling.screen_available,
                 on_screen_delegation=logical_call.pin_screen,
                 on_follow_up_waiting=tooling.on_follow_up_waiting,
+                jobs_ended=tooling.jobs_ended,
                 record_usage=partial(
                     record_call_voice_usage,
                     config=self._config,

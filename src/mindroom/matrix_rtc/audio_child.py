@@ -75,6 +75,7 @@ class _AudioChild:
         self._desktop: LiveRelay | None = None
         self._requests: set[asyncio.Task[None]] = set()
         self._responses: dict[int, tuple[asyncio.Future[CallAgentResponse], ProgressSink | None]] = {}
+        self._jobs_ended = asyncio.Event()
         self._next_request = 0
         self._closed = False
         self._speech: tuple[str, float] | None = None
@@ -110,6 +111,8 @@ class _AudioChild:
             self._bridge.set_speaking_rate(message["speed"])
         elif kind in {"RespondProgress", "RespondResult", "RespondError"}:
             self._resolve_response(message)
+        elif kind == "JobsEnded":
+            self._jobs_ended.set()
         elif kind == "Close":
             await self._close_bridge()
             self._send({"type": "Closed"})
@@ -216,7 +219,12 @@ class _AudioChild:
             on_session_terminated=lambda retryable: self._send({"type": "Terminated", "retryable": retryable}),
             on_session_error=lambda error: self._send({"type": "SessionError", "message": error}),
             on_follow_up_waiting=lambda waiting: self._send({"type": "FollowUpWaiting", "waiting": waiting}),
+            jobs_ended=self._wait_for_ended_jobs if message.get("reports_jobs") else None,
         )
+
+    async def _wait_for_ended_jobs(self) -> None:
+        await self._jobs_ended.wait()
+        self._jobs_ended.clear()
 
     def _sample(self, share_id: str, captured: int, *, generation: int | None = None) -> None:
         if not captured:
@@ -232,7 +240,7 @@ class _AudioChild:
                 },
             )
 
-    def _speech_responder(self) -> Callable[[str, object], Awaitable[CallAgentResponse]] | None:
+    def _speech_responder(self) -> Callable[[str | None, object], Awaitable[CallAgentResponse]] | None:
         # The previous utterance may already have crossed IPC and be waiting on the provider connection.
         if self._screen_request is not None:
             self._send({"type": "DiscardScreenFrame", "req": self._screen_request})
@@ -275,12 +283,15 @@ class _AudioChild:
 
     async def _respond(
         self,
-        prompt: str,
+        prompt: str | None,
         _on_tools_executed: object,
         *,
         speech: tuple[str, float] | None = None,
     ) -> CallAgentResponse:
-        """Ask the main process to run one agent turn; cancelling asks it to cancel that turn."""
+        """Ask the main process to run one agent turn, without a prompt one that reports ended background jobs.
+
+        Cancelling asks it to cancel that turn.
+        """
         if self._closed:
             raise asyncio.CancelledError
         request = self._next_request

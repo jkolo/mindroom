@@ -16,6 +16,7 @@ from statistics import median
 from typing import TYPE_CHECKING
 
 from mindroom.llm.events import ToolCompleted, ToolStarted
+from mindroom.tool_system.tool_function import ToolReceiptText
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -57,7 +58,8 @@ class _TurnProgress:
         elif isinstance(chunk, ToolCompleted) and (running := self._running.pop(chunk.call.tool_call_id, None)):
             tool_name, started = running
             self._finished.append(tool_name)
-            if not chunk.call.is_error:
+            # A call that goes on as a background job answered with the job, not its result.
+            if not chunk.call.is_error and not isinstance(chunk.call.result, ToolReceiptText):
                 _past_seconds[tool_name].append(time.monotonic() - started)
 
     def elapsed(self) -> float:

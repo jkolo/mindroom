@@ -9548,6 +9548,8 @@ depends_on = [
     "mindroom.session_ids",
     "mindroom.hooks.enrichment",
     "mindroom.hooks.types",
+    "mindroom.matrix_rtc.call_jobs",
+    "mindroom.tool_jobs.control",
 ]
 
 [[modules]]
@@ -9623,9 +9625,24 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.matrix_rtc.call_jobs"
+depends_on = [
+    "mindroom.tool_jobs.conversation_key",
+    "mindroom.tool_jobs.follow_ups",
+    "mindroom.tool_jobs.instances",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.turn_origin",
+    "mindroom.turn_restrictions",
+]
+visibility = [
+    "mindroom.matrix_rtc.call_tools",
+]
+
+[[modules]]
 path = "mindroom.matrix_rtc.call_progress"
 depends_on = [
     "mindroom.llm",
+    "mindroom.tool_system.tool_function",
 ]
 visibility = [
     "mindroom.matrix_rtc.call_tools",
@@ -16459,6 +16476,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.turn_restrictions",
     "mindroom.tool_system.context_scope",
+    "mindroom.session_ids",
 ]
 visibility = [
     "mindroom.workflow_runs.peer_delivery",
@@ -16515,6 +16533,7 @@ visibility = [
     "mindroom.tool_jobs.client_cancel",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_jobs.execution",
+    "mindroom.matrix_rtc.call_jobs",
 ]
 
 [[modules]]
@@ -16544,6 +16563,7 @@ visibility = [
     "mindroom.tools.shell",
     "mindroom.custom_tools.egress_credentials",
     "mindroom.tool_jobs.detached",
+    "mindroom.matrix_rtc.call_tools",
 ]
 
 [[modules]]
@@ -16592,6 +16612,7 @@ depends_on = [
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.workflow_runs.store",
     "mindroom.session_storage.checkpoint",
+    "mindroom.session_ids",
 ]
 visibility = [
     "mindroom.orchestrator",
@@ -17194,6 +17215,7 @@ visibility = [
     "mindroom.bot",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.response_runner",
+    "mindroom.matrix_rtc.call_jobs",
 ]
 
 [[modules]]
@@ -17204,6 +17226,7 @@ visibility = [
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_jobs.follow_ups",
     "mindroom.tool_jobs.runtime",
+    "mindroom.matrix_rtc.call_jobs",
 ]
 
 [[modules]]

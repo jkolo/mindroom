@@ -46,3 +46,7 @@ class CallFollowUp:
     async def wait_for_requester_steer(self) -> None:
         """Wait until a request waits."""
         await self._waiting.wait()
+
+    async def wait(self) -> None:
+        """Release the running turn's waits on background jobs once a request waits."""
+        await self._waiting.wait()

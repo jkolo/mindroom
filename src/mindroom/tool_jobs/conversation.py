@@ -97,6 +97,7 @@ def current_conversation() -> tuple[ToolJobRuntime, ConversationKey] | None:
         thread_id=context.resolved_thread_id,
         requester_id=context.requester_id,
         silent=context.silent,
+        call=runtime.running_call(context.session_id),
     )
 
 
