@@ -9505,6 +9505,7 @@ depends_on = [
 path = "mindroom.matrix_rtc.call_tools"
 depends_on = [
     "mindroom.ai_runtime",
+    "mindroom.matrix_rtc.call_progress",
     "mindroom.matrix_rtc.follow_up",
     "mindroom.matrix_rtc.screen_share",
     "mindroom.desktop.client",
@@ -9618,6 +9619,15 @@ depends_on = [
 visibility = [
     "mindroom.matrix_rtc.audio_process",
     "mindroom.matrix_rtc.call_manager",
+    "mindroom.matrix_rtc.call_tools",
+]
+
+[[modules]]
+path = "mindroom.matrix_rtc.call_progress"
+depends_on = [
+    "mindroom.llm",
+]
+visibility = [
     "mindroom.matrix_rtc.call_tools",
 ]
 

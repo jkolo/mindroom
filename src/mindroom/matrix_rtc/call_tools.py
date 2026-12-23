@@ -67,6 +67,7 @@ from mindroom.llm.provider import Capabilities, ModelIdentity, TokenCounter
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import HelperUsage, MessageMetrics, ModelMetrics, RequestUsage, RunMetrics, VoiceDuration
 from mindroom.logging_config import get_logger
+from mindroom.matrix_rtc.call_progress import call_progress
 from mindroom.matrix_rtc.follow_up import CallFollowUp
 from mindroom.matrix_rtc.live_control import live_control_turn
 from mindroom.matrix_rtc.live_desktop import delegated_desktop
@@ -79,7 +80,7 @@ from mindroom.matrix_rtc.screen_share import (
     native_control_requested,
     verified_caller_turn,
 )
-from mindroom.matrix_rtc.voice_agent import CallAgentResponse
+from mindroom.matrix_rtc.voice_agent import CallAgentResponse, turn_progress
 from mindroom.message_target import MessageTarget
 from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.providers.registry import model_token_counter
@@ -1133,7 +1134,7 @@ async def _run_authorized_call_agent(
             if handoff_note and _matrix_message_available_during_call(build, native_responder=True, refused=refused):
                 note = EnrichmentItem(key="call_origin_handoff", text=handoff_note, cache_policy="stable")
                 prepared = replace(prepared, system_enrichment_items=(*system_enrichment_items, note))
-            async with AsyncExitStack() as stack:
+            async with AsyncExitStack() as stack, call_progress(turn_progress.get()) as on_update:
                 prepared = await _bind_call_desktop(
                     stack,
                     runtime,
@@ -1154,6 +1155,7 @@ async def _run_authorized_call_agent(
                         config,
                         # The call stores what it spoke of an interrupted reply itself.
                         sinks=TurnSinks(turn_recorder=recorder, persist_interrupted=False),
+                        on_update=on_update,
                     ),
                     # A verified helper window replaces the screen source and owns the actual receipt.
                     prepared.live_vision,

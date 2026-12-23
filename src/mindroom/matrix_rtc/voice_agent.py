@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
@@ -56,12 +57,14 @@ __all__ = [
     "CascadedVoiceBridge",
     "LiveVoiceAgentOptions",
     "LiveVoiceUsage",
+    "ProgressSink",
     "RealtimeCallUsage",
     "RealtimeVoiceBridge",
     "SpeechServiceOptions",
     "VoiceAgentOptions",
     "VoiceSession",
     "matrix_calls_dependencies_available",
+    "turn_progress",
 ]
 
 logger = get_logger(__name__)
@@ -492,6 +495,10 @@ class RealtimeCallUsage:
 
 
 type _Responder = Callable[[str, Callable[[list[str]], None] | None], Awaitable[CallAgentResponse]]
+#: Receives a note on a running turn, and whether to say it aloud rather than only let the speech model know it.
+type ProgressSink = Callable[[str, bool], None]
+#: Where the running Live delegation wants notes on its agent turn.
+turn_progress: ContextVar[ProgressSink | None] = ContextVar("turn_progress", default=None)
 
 
 @dataclass(frozen=True)

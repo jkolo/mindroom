@@ -13,7 +13,7 @@ from structlog.testing import capture_logs
 
 from mindroom.matrix_rtc.live_relay import LiveRelay, desktop_turn
 from mindroom.matrix_rtc.live_voice_agent import _live_speaking_rate_instruction, _LiveDelegationRunner
-from mindroom.matrix_rtc.voice_agent import CallAgentResponse, LiveVoiceAgentOptions
+from mindroom.matrix_rtc.voice_agent import CallAgentResponse, LiveVoiceAgentOptions, turn_progress
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -35,10 +35,15 @@ class CommentarySink:
 
     def __init__(self) -> None:
         self.results: list[tuple[str, str | None]] = []
+        self.quiet: list[tuple[str, str | None]] = []
 
     def append_commentary(self, text: str, *, delegation_id: str | None = None) -> None:
         """Record one outgoing provider message."""
         self.results.append((text, delegation_id))
+
+    def append_thinking(self, text: str, *, delegation_id: str | None = None) -> None:
+        """Record one outgoing message the model does not say."""
+        self.quiet.append((text, delegation_id))
 
 
 def _options(respond: object, **kwargs: object) -> LiveVoiceAgentOptions:
@@ -154,6 +159,40 @@ async def test_live_serializes_responder_admission_and_cancels_queued_work() -> 
     assert len(requests) == 1
     assert not runner._tasks
     assert sink.results == []
+
+
+@pytest.mark.asyncio
+async def test_live_progress_notes_reach_the_running_delegation_only() -> None:
+    """A note is quiet context or speech for its delegation, and one after the turn's cancellation is dropped."""
+    started = asyncio.Event()
+
+    async def respond(_text: str, _on_tools: Callable[[list[str]], None] | None) -> CallAgentResponse:
+        report = turn_progress.get()
+        assert report is not None
+        report("Running now: shell for 5 s.", False)
+        report("Running now: shell for 25 s.", True)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            report("Running now: shell for 35 s.", True)
+        return CallAgentResponse("unreachable")
+
+    sink = CommentarySink()
+    runner = _LiveDelegationRunner(_options(respond), cast("GPTLiveSession", sink))
+    runner.submit(GPTLiveDelegation("one", "Check the logs."), ChatContext.empty())
+    await asyncio.wait_for(started.wait(), 5)
+
+    assert sink.quiet == [("Running now: shell for 5 s.", "one")]
+    assert sink.results == [("Running now: shell for 25 s.", "one")]
+    # Only spoken notes are commentary, whose sends the runner pairs with the client events the SDK reports.
+    runner.on_client_event({"type": "session.thinking.append", "event_id": "e1", "delegation_id": "one"})
+    assert runner.has_unsent_commentary
+    runner.on_client_event({"type": "session.commentary.append", "event_id": "e2", "delegation_id": "one"})
+    assert not runner.has_unsent_commentary
+
+    await runner.aclose()
+    assert len(sink.quiet) == len(sink.results) == 1
 
 
 @pytest.mark.asyncio

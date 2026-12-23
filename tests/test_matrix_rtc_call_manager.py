@@ -4526,7 +4526,7 @@ def test_live_instructions_include_origin_brief_within_limit() -> None:
     assert text.endswith(_LIVE_VOICE_INSTRUCTIONS)
 
     # A prompt that leaves no room for a useful brief keeps today's output exactly.
-    full_prompt = "Caller-scoped background context. " * 2_640
+    full_prompt = "Caller-scoped background context. " * 2_630
     no_brief = _build_live_instructions(full_prompt, agent_display_name="Helper", counter=_VOICE)
     assert 15_700 < _voice_tokens(no_brief) <= 16_000
     assert (

@@ -8,6 +8,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import wait_for_future_until_complete
@@ -22,6 +23,7 @@ from mindroom.matrix_rtc.voice_agent import (
     LiveVoiceUsage,
     RealtimeVoiceBridge,
     VoiceSession,
+    turn_progress,
 )
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.timing import elapsed_ms_since
@@ -298,6 +300,7 @@ class _LiveDelegationRunner:
                 if binding is not None and binding != self._desktop_binding():
                     binding = None
             desktop_turn.set(binding)
+            turn_progress.set(partial(self._report_progress, task, identifier))
             try:
                 response = await options.respond(prompt, options.on_tools_executed)
                 self._log_stage(identifier, "response_done", response_chars=len(response.text))
@@ -319,6 +322,15 @@ class _LiveDelegationRunner:
                 if self._options.on_session_error is not None:
                     self._options.on_session_error(_DELEGATION_ERROR)
                 self._append_commentary(identifier, [_DELEGATION_ERROR])
+
+    def _report_progress(self, task: asyncio.Task[None], delegation_id: str, note: str, speak: bool) -> None:
+        """Tell the speech model what a running delegation does, aloud or as quiet context."""
+        if self._closed or task.cancelling():
+            return
+        if speak:
+            self._append_commentary(delegation_id, list(_commentary_chunks(note)))
+        else:
+            self._session.append_thinking(note, delegation_id=delegation_id)
 
     def _append_commentary(self, delegation_id: str, chunks: list[str]) -> None:
         for index, chunk in enumerate(chunks):

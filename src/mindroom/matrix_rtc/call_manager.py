@@ -213,6 +213,8 @@ _LIVE_VOICE_TEMPLATE = (
     "Delegate requests needing tools, research, additional memory, or actions to the agent; "
     "it executes the tool workflows described above. Relay its answer conversationally. Never claim to have "
     "checked information or completed work until the agent returns the result. "
+    "The agent sends progress notes while it works. If the caller asks what takes so long, say from the notes what is "
+    "running, for how long, and how long it usually takes. Never guess the remaining time or take a note for a result. "
     "When the caller asks you to speak faster, slower, or at a specific speed, adjust your pace immediately "
     "and delegate the speed change so it persists."
 )
@@ -226,6 +228,8 @@ _LIVE_OVERSIZED_INSTRUCTIONS = (
     "about identity or preferences, research, memory, tools, and actions. Do not answer substantive requests from "
     "your own knowledge or infer omitted instructions. Relay only the agent's returned answer, briefly and naturally, "
     "without markdown. Never claim to have checked information or completed work until the agent returns the result. "
+    "The agent sends progress notes while it works. If the caller asks what takes so long, say from the notes what is "
+    "running, for how long, and how long it usually takes. Never guess the remaining time or take a note for a result. "
     "When the caller asks you to speak faster, slower, or at a specific speed, adjust your pace immediately "
     "and delegate the speed change so it persists."
 )

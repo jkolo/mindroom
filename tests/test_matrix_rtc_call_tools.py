@@ -57,7 +57,7 @@ from mindroom.matrix_rtc.call_tools import (
     _wrap_tool_function,
     build_call_tools,
 )
-from mindroom.matrix_rtc.voice_agent import CallAgentResponse
+from mindroom.matrix_rtc.voice_agent import CallAgentResponse, turn_progress
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
@@ -1128,6 +1128,7 @@ async def test_call_responder_uses_normal_agent_turn_and_refuses_unsafe_function
         config: Config,
         *,
         sinks: TurnSinks,
+        **_kwargs: object,
     ) -> TurnResult:
         context = _bound_tool_context()
         assert context.tool_function_filter is not None
@@ -1277,7 +1278,12 @@ async def test_call_responder_uses_normal_agent_turn_and_refuses_unsafe_function
         else []
     )
 
-    async def cancel_before_playout(turn: ResponseTurnContext, *_args: object, sinks: TurnSinks) -> TurnResult:
+    async def cancel_before_playout(
+        turn: ResponseTurnContext,
+        *_args: object,
+        sinks: TurnSinks,
+        **_kwargs: object,
+    ) -> TurnResult:
         recorder = sinks.turn_recorder
         assert recorder is not None
         recorder.start(user_message=turn.prompt, user_message_is_structured=False, run_metadata={})
@@ -1300,7 +1306,12 @@ async def test_call_responder_uses_normal_agent_turn_and_refuses_unsafe_function
     assert persisted_interruptions[-1]["original_status"] is RunStatus.cancelled
     assert recorded_tool_uses[-1] == ["calendar"]
 
-    async def return_error_without_run_id(turn: ResponseTurnContext, *_args: object, sinks: TurnSinks) -> TurnResult:
+    async def return_error_without_run_id(
+        turn: ResponseTurnContext,
+        *_args: object,
+        sinks: TurnSinks,
+        **_kwargs: object,
+    ) -> TurnResult:
         recorder = sinks.turn_recorder
         assert recorder is not None
         recorder.start(user_message=turn.prompt, user_message_is_structured=False, run_metadata={})
@@ -2303,7 +2314,12 @@ async def test_cascaded_responder_waits_for_interrupted_playout_settlement(
         def build_context(self, target: MessageTarget, **_kwargs: object) -> ToolRuntimeContext:
             return _runtime_context(config=config, runtime_paths=runtime_paths, target=target)
 
-    async def fake_ai_response(turn: ResponseTurnContext, *_args: object, sinks: TurnSinks) -> TurnResult:
+    async def fake_ai_response(
+        turn: ResponseTurnContext,
+        *_args: object,
+        sinks: TurnSinks,
+        **_kwargs: object,
+    ) -> TurnResult:
         assert _bound_tool_context().tool_function_filter is not None
         prompt = turn.prompt
         ai_prompts.append(prompt)
@@ -3032,6 +3048,48 @@ async def test_only_the_prepared_delegate_can_advertise_or_receive_a_screen(
     assert source.call_count == (2 if supported else 1)
     assert tooling.close is not None
     await tooling.close()
+
+
+@pytest.mark.asyncio
+async def test_a_live_turn_reports_its_running_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The delegation that waits for a turn learns which tool runs before the turn answers."""
+    monkeypatch.setattr("mindroom.matrix_rtc.call_progress._FIRST_NOTE_S", 0)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_progress._NOTE_INTERVAL_S", 0.01)
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(runtime_paths, tools=["calculator"], include_default_tools=False, memory_backend="none")
+    notes: list[str] = []
+    finished = asyncio.Event()
+
+    def report(note: str, _speak: bool) -> None:
+        notes.append(note)
+        if "the last was calculate" in note:
+            finished.set()
+
+    model = ScriptedModel(
+        [
+            calls(tool_call("calculate", "sum", action="add", a=20, b=22)),
+            [Await(finished.wait), *answer("The sum is 42.")],
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+        enable_responder=True,
+        reconcile_spoken_response=False,
+    )
+    assert tooling.responder is not None
+    turn_progress.set(report)
+    async with asyncio.timeout(10):
+        assert (await tooling.responder("Add 20 and 22", None)).text == "The sum is 42."
+
+    assert notes[-1].endswith("Tool calls finished: 1, the last was calculate.")
+    assert "42" not in " ".join(notes)
 
 
 @pytest.mark.asyncio

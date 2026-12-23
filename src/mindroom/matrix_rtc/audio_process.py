@@ -21,6 +21,7 @@ import signal
 import socket
 import subprocess
 import sys
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid4
 
@@ -29,7 +30,7 @@ from mindroom.matrix_rtc.audio_protocol import desktop_writable, encode_frame, e
 from mindroom.matrix_rtc.live_desktop import LiveDesktop, delegated_desktop
 from mindroom.matrix_rtc.live_relay import desktop_turn, valid_packet
 from mindroom.matrix_rtc.screen_share import ScreenConsent, ScreenShare, native_control_action, verified_caller_turn
-from mindroom.matrix_rtc.voice_agent import LiveVoiceAgentOptions, LiveVoiceUsage
+from mindroom.matrix_rtc.voice_agent import LiveVoiceAgentOptions, LiveVoiceUsage, turn_progress
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -542,6 +543,7 @@ class ProcessLiveVoiceBridge:
         desktop_turn.set(desktop if not options.native_video or action is not None else None)
         control_action = action if desktop is not None and self.current_desktop_turn() else None
         verified_caller_turn.set(options.native_video)
+        turn_progress.set(partial(self._send_progress, request))
         try:
             # Both IPC messages can arrive in the same read before this task has even started.
             with self._screen.turn(
@@ -579,6 +581,10 @@ class ProcessLiveVoiceBridge:
                 )
         finally:
             self._responds.pop(request, None)
+
+    def _send_progress(self, request: int, note: str, speak: bool) -> None:
+        if not self._delegation_stopped():
+            self._send({"type": "RespondProgress", "req": request, "note": note, "speak": speak})
 
     async def _save_usage(self, usage: LiveVoiceUsage, previous: asyncio.Task[None] | None) -> None:
         """Store usage snapshots in order; remember each provider session's newest failed snapshot."""

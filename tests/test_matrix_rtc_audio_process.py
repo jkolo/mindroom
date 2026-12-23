@@ -47,6 +47,7 @@ from mindroom.matrix_rtc.voice_agent import (
     CallAgentResponse,
     LiveVoiceAgentOptions,
     LiveVoiceUsage,
+    turn_progress,
 )
 from mindroom.providers.openai.responses import ResponsesAdapter
 from tests.providers.bare_adapter import drain
@@ -378,6 +379,39 @@ async def test_child_respond_round_trip() -> None:
 
 
 @pytest.mark.asyncio
+async def test_child_progress_reaches_the_delegation_until_its_result() -> None:
+    """Notes on a running turn go to the delegation that asked for it, and late ones are dropped."""
+    notes: list[tuple[str, bool]] = []
+    async with child_channel() as channel:
+        options = await channel.agent_options()
+        turn_progress.set(lambda note, speak: notes.append((note, speak)))
+        answer = asyncio.create_task(options.respond("weather?", None))
+        turn_progress.set(None)
+        request = await channel.recv()
+        note = {"type": "RespondProgress", "req": request["req"], "note": "Running now: weather.", "speak": True}
+        channel.send(note)
+        channel.send(
+            {
+                "type": "RespondResult",
+                "req": request["req"],
+                "text": "sunny",
+                "tool_names": [],
+                "turn_id": None,
+                "superseded": False,
+            },
+        )
+        channel.send(note)
+        assert (await answer).text == "sunny"
+        # The next request's answer proves the child has read the late note.
+        failing = asyncio.create_task(options.respond("again?", None))
+        request = await channel.recv()
+        channel.send({"type": "RespondError", "req": request["req"], "message": "agent failed"})
+        with pytest.raises(RuntimeError, match="agent failed"):
+            await failing
+    assert notes == [("Running now: weather.", True)]
+
+
+@pytest.mark.asyncio
 async def test_child_cancelled_respond_sends_cancel() -> None:
     """Cancelling a delegation in the child tells the main process to cancel its agent turn."""
     async with child_channel() as channel:
@@ -669,6 +703,26 @@ async def test_proxy_respond_runs_in_main_with_tool_callback() -> None:
         child_options = bridges[0].options
         assert child_options is not None
         assert await child_options.respond("weather?", None) == main.responses["weather?"]
+
+
+@pytest.mark.asyncio
+async def test_proxy_progress_reaches_the_child_delegation() -> None:
+    """Notes the main-process turn reports arrive at the child delegation that waits for it."""
+    notes: list[tuple[str, bool]] = []
+
+    async def respond(_prompt: str, _tools: object) -> CallAgentResponse:
+        report = turn_progress.get()
+        assert report is not None
+        report("Running now: weather.", False)
+        return CallAgentResponse("sunny")
+
+    async with proxy_bridge() as (bridge, bridges, _children):
+        await bridge.start_agent(replace(_main_side().options(), respond=respond))
+        child_options = bridges[0].options
+        assert child_options is not None
+        turn_progress.set(lambda note, speak: notes.append((note, speak)))
+        assert (await child_options.respond("weather?", None)).text == "sunny"
+    assert notes == [("Running now: weather.", False)]
 
 
 @pytest.mark.asyncio

@@ -39,13 +39,13 @@ from mindroom.matrix_rtc.audio_protocol import (
 from mindroom.matrix_rtc.focus import SfuGrant
 from mindroom.matrix_rtc.live_relay import desktop_turn
 from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge
-from mindroom.matrix_rtc.voice_agent import CallAgentResponse, LiveVoiceAgentOptions
+from mindroom.matrix_rtc.voice_agent import CallAgentResponse, LiveVoiceAgentOptions, turn_progress
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mindroom.matrix_rtc.live_relay import LiveRelay
-    from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage
+    from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage, ProgressSink
 
 __all__ = []
 
@@ -74,7 +74,7 @@ class _AudioChild:
         self._bridge: Any = None
         self._desktop: LiveRelay | None = None
         self._requests: set[asyncio.Task[None]] = set()
-        self._responses: dict[int, asyncio.Future[CallAgentResponse]] = {}
+        self._responses: dict[int, tuple[asyncio.Future[CallAgentResponse], ProgressSink | None]] = {}
         self._next_request = 0
         self._closed = False
         self._speech: tuple[str, float] | None = None
@@ -108,7 +108,7 @@ class _AudioChild:
             self._request(message["id"], self._bridge.start_agent(self._agent_options(message)))
         elif kind == "SetSpeakingRate":
             self._bridge.set_speaking_rate(message["speed"])
-        elif kind in {"RespondResult", "RespondError"}:
+        elif kind in {"RespondProgress", "RespondResult", "RespondError"}:
             self._resolve_response(message)
         elif kind == "Close":
             await self._close_bridge()
@@ -286,7 +286,7 @@ class _AudioChild:
         request = self._next_request
         self._next_request += 1
         response = asyncio.get_running_loop().create_future()
-        self._responses[request] = response
+        self._responses[request] = response, turn_progress.get()
         message: dict[str, Any] = {"type": "RespondRequest", "req": request, "prompt": prompt}
         if (binding := desktop_turn.get()) is not None:
             message["desktop"] = binding
@@ -304,10 +304,13 @@ class _AudioChild:
                 self._screen_request = None
 
     def _resolve_response(self, message: dict[str, Any]) -> None:
-        response = self._responses.get(message["req"])
+        response, progress = self._responses.get(message["req"], (None, None))
         if response is None or response.done():
             return
-        if message["type"] == "RespondResult":
+        if message["type"] == "RespondProgress":
+            if progress is not None:
+                progress(message["note"], message["speak"])
+        elif message["type"] == "RespondResult":
             response.set_result(
                 CallAgentResponse(
                     text=message["text"],
@@ -335,7 +338,7 @@ class _AudioChild:
         # Fence native media and any runner with an already resolved result before startup cleanup can wait.
         if self._bridge is not None:
             self._bridge.fence_shutdown()
-        for response in self._responses.values():
+        for response, _ in self._responses.values():
             response.cancel()
         self._close_desktop()
         self._desktop = None
