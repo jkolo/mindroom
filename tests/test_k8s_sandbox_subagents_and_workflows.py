@@ -61,6 +61,7 @@ from mindroom.delegation.workers import (
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import system_text
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.llm.usage import Decoded
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponseTurnContext
 from mindroom.run_storage import RunStorage
@@ -729,7 +730,14 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
 
     target = DelegationTarget("leader", "audit", dedicated_worker=True, resource_profile="small", sandbox=ro_sandbox)
     with pytest.raises(RuntimeError, match="worker placement no longer matches its parent requirement"):
-        delegation_execution._validate_child_scope(tampered_rw, target, caller_identity=owner, config=cfg, depth=0)
+        delegation_execution._validate_child_scope(
+            tampered_rw,
+            target,
+            caller_identity=owner,
+            config=cfg,
+            depth=0,
+            fresh=False,
+        )
 
     assert DelegationChild.from_dict(asdict(child)).worker_sandbox == ro_sandbox
     with pytest.raises(TypeError, match="Invalid worker sandbox snapshot"):
@@ -826,10 +834,10 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
     observation = MagicMock(turn_id="child-turn-1")
     observation.subagent_cost = MagicMock()
 
-    async def _fake_read(*_a: object, **_kw: object) -> RunRecord:
-        return paused
+    async def _fake_read(*_a: object, **_kw: object) -> Decoded[RunRecord]:
+        return Decoded(paused)
 
-    monkeypatch.setattr(delegation_execution, "read_child_run", _fake_read)
+    monkeypatch.setattr(delegation_execution, "read_child_evidence", _fake_read)
     called_toolkits: list[tuple[str, ...]] = []
 
     async def _capture_required(*_a: object, **kw: object) -> frozenset[str]:

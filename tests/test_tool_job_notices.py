@@ -30,7 +30,7 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
 from mindroom.prompts import BACKGROUND_JOBS_ENDED_NOTICE
-from mindroom.response_turn import TurnContinuationRunState
+from mindroom.response_turn import TurnContinuationRunState, TurnRunState, TurnSinks
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.counts import utf8_byte_bound
 from mindroom.tool_jobs.consumption import set_consumption_storage
@@ -669,20 +669,12 @@ async def test_only_a_standard_reply_opens_with_the_job_note(
         ):
             await ai._prepare_agent_run_context(
                 replace(make_turn_context("leader"), agent_mode=agent_mode),
-                TurnContinuationRunState.initial(
-                    prompt="hello",
-                    model_prompt=None,
-                    current_timestamp_ms=None,
-                    current_prompt_is_structured=False,
-                    current_event_id=None,
-                    run_id=None,
-                    continuation_model_prompt_tail="",
-                ),
+                TurnRunState(record=TurnRecorder()),
+                TurnSinks(),
+                TurnContinuationRunState(active_run_id=None),
                 session_id=conversation.context.session_id,
                 runtime_paths=conversation.context.runtime_paths,
                 config=conversation.context.config,
-                scope_context=None,
-                turn_recorder=TurnRecorder(),
             )
         assert [msg.meta.runtime_event for msg in seen[0]] == (["handoff"] if agent_mode == "standard" else [])
     finally:
