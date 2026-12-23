@@ -47,6 +47,7 @@ from mindroom.background_tasks import (
 )
 from mindroom.config.calls import REALTIME_SPEAKING_RATE_BOUNDS
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
+from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
 from mindroom.desktop.client import screen_call
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context, record_helper_usage
@@ -625,6 +626,7 @@ class _CallAgentCache:
             delegation_executor=DelegationExecutor(
                 run_child=run_delegated_child_response,
                 run_direct_child=run_delegated_child_response,
+                build_job=delegation_call_job,
             ),
         )
         for toolkit in self.extra_toolkits:

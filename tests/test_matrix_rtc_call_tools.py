@@ -83,10 +83,12 @@ from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, Too
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.usage.stats import collect_admin_usage
+from tests.access_schema_support import with_responder_access
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
+from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.fakes.token_counter import fake_token_counter
 from tests.history_helpers import replay_settings
@@ -3177,6 +3179,36 @@ class _SlowSum:
 
 
 @asynccontextmanager
+async def _call_with_jobs(
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> AsyncIterator[tuple[ToolJobRuntime, CallAgentTooling]]:
+    pin_background_tool_jobs(config, runtime_paths)
+    runtime = await tool_job_runtime(runtime_paths.storage_root)
+    register_background_runtime(runtime_paths, runtime)
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+        session_id=create_call_session_id("!room:example.org", None),
+        enable_responder=True,
+        reconcile_spoken_response=False,
+        background_jobs=True,
+    )
+    assert tooling.close is not None
+    try:
+        async with asyncio.timeout(20):
+            yield runtime, tooling
+    finally:
+        await tooling.close()
+        await runtime.shutdown()
+
+
+@asynccontextmanager
 async def _slow_sum_call(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3199,31 +3231,12 @@ async def _slow_sum_call(
     runtime_paths = test_runtime_paths(tmp_path)
     config = _ollama_config(runtime_paths, tools=["calculator"], include_default_tools=False, memory_backend="none")
     config.tool_approval.rules = list(approval_rules)
-    pin_background_tool_jobs(config, runtime_paths)
-    runtime = await tool_job_runtime(runtime_paths.storage_root)
-    register_background_runtime(runtime_paths, runtime)
-    tooling = await build_call_tools(
-        agent_name=AGENT,
-        config=config,
-        runtime_paths=runtime_paths,
-        tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
-        room_id="!room:example.org",
-        requester_id=REQUESTER,
-        authorize_operation=_authorized_call_operation,
-        session_id=create_call_session_id("!room:example.org", None),
-        enable_responder=True,
-        reconcile_spoken_response=False,
-        background_jobs=True,
-    )
-    assert tooling.close is not None
     chat = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target()).execution_identity
-    try:
-        async with asyncio.timeout(20):
+    async with _call_with_jobs(config, runtime_paths) as (runtime, tooling):
+        try:
             yield _SlowSum(runtime, tooling, model, chat, started, release)
-    finally:
-        release.set()
-        await tooling.close()
-        await runtime.shutdown()
+        finally:
+            release.set()
 
 
 @pytest.mark.asyncio
@@ -3302,6 +3315,114 @@ async def test_a_tool_a_call_refuses_never_becomes_a_job(tmp_path: Path, monkeyp
         assert not call.runtime.retained_jobs()
     [refusal] = [message for message in call.model.requests[-1].messages if message.role == "tool"]
     assert refusal.content == _TEXT_CHAT_REQUIRED_MESSAGE
+
+
+@dataclass
+class _HeldSubagent:
+    """A call whose agent asked a subagent twice: the first answer is told, the second waits until released."""
+
+    runtime: ToolJobRuntime
+    tooling: CallAgentTooling
+    model: ScriptedModel
+    release: asyncio.Event
+    job_id: str
+
+
+@asynccontextmanager
+async def _held_subagent_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    *turns: list[ScriptStep],
+) -> AsyncIterator[_HeldSubagent]:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        started.set()
+        await release.wait()
+
+    ask = {"agent_name": "other", "task": "Say hi", "title": "Say hi"}
+    model = ScriptedModel([calls(tool_call("run_subagent", "first", **ask)), answer("They said hi.")])
+    child = ScriptedModel([answer("Hi from Other."), [Await(hold), *answer("Bye from Other.")]])
+    ScriptedAgents({AGENT: model, "other": child, "default": model}).install(monkeypatch)
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = Config(
+        agents={
+            AGENT: AgentConfig(display_name="Helper", delegate_to=["other"], include_default_tools=False),
+            "other": AgentConfig(display_name="Other", include_default_tools=False),
+        },
+        memory={"backend": "none"},
+        models={"default": ModelConfig(provider="ollama", id="test")},
+    )
+    config = bind_runtime_paths(with_responder_access(config, "other", users=[REQUESTER]), runtime_paths)
+    async with _call_with_jobs(config, runtime_paths) as (runtime, tooling):
+        assert tooling.responder is not None
+        assert tooling.on_follow_up_waiting is not None
+        assert (await tooling.responder("Ask Other to say hi", None)).text == "They said hi."
+        [result] = [str(message.content) for message in model.requests[-1].messages if message.role == "tool"]
+        assert "Hi from Other." in result
+
+        subagent_id = result.partition("Subagent ID: ")[2][:32]
+        again = ask if tool == "run_subagent" else {"subagent_id": subagent_id, "message": "Say bye"}
+        model.turns.extend([calls(tool_call(tool, "second", **again)), *turns])
+        turn = asyncio.create_task(tooling.responder("Ask Other to say bye", None))  # type: ignore[arg-type]
+        await started.wait()
+        tooling.on_follow_up_waiting(True)
+        assert (await turn).superseded
+        tooling.on_follow_up_waiting(False)
+        [job] = runtime.live_jobs()
+        try:
+            yield _HeldSubagent(runtime, tooling, model, release, job.job_id)
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("tool", ["run_subagent", "continue_subagent"])
+@pytest.mark.asyncio
+async def test_a_live_call_reports_a_subagent_that_outlived_its_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+) -> None:
+    """A subagent answers within its turn when nobody speaks, and in a report once a new request passed it."""
+    async with _held_subagent_call(
+        tmp_path,
+        monkeypatch,
+        tool,
+        answer("The light is on."),
+        calls(tool_call("job", "collect", action="collect")),
+        answer("They said bye."),
+    ) as call:
+        assert call.tooling.responder is not None
+        assert call.tooling.jobs_ended is not None
+        light = await call.tooling.responder("Turn on the light", None)
+        call.release.set()
+        await call.tooling.jobs_ended()
+        report = await call.tooling.responder(None, None)
+
+    assert light.text == "The light is on."
+    assert report.text == "They said bye."
+    assert any("Bye from Other." in str(message.content) for message in call.model.requests[-1].messages)
+    assert not call.runtime.follow_up_candidate_revisions()
+
+
+@pytest.mark.parametrize("tool", ["run_subagent", "continue_subagent"])
+@pytest.mark.asyncio
+async def test_chat_takes_over_a_subagent_the_call_left_running(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+) -> None:
+    """Hanging up neither stops a subagent nor loses its answer."""
+    async with _held_subagent_call(tmp_path, monkeypatch, tool) as call:
+        assert call.tooling.close is not None
+        await call.tooling.close()
+        call.release.set()
+        await wait_for_status(call.runtime, call.job_id, "completed")
+
+        [key] = call.runtime.follow_up_candidate_revisions()
+        assert key.call is None
+        assert call.job_id in [ended.job_id for ended in await call.runtime.ended_jobs(key)]
 
 
 @pytest.mark.asyncio

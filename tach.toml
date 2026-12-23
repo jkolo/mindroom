@@ -9510,6 +9510,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix_rtc.call_tools"
 depends_on = [
+    "mindroom.delegation.execution",
     "mindroom.ai_runtime",
     "mindroom.matrix_rtc.call_progress",
     "mindroom.matrix_rtc.follow_up",
