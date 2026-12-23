@@ -21,6 +21,7 @@ from uuid import uuid4
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.llm.usage import TokenCounts
 from mindroom.logging_config import get_logger
+from mindroom.matrix_rtc.share_track import ShareTrack
 from mindroom.tool_system.dependencies import check_deps_installed
 
 if TYPE_CHECKING:
@@ -841,6 +842,7 @@ class RealtimeVoiceBridge(VoiceSession):
         self._own_key: bytes | None = None
         self._installed: set[str] = set()
         self._decrypted: set[str] = set()
+        self._share: ShareTrack | None = None
 
     def set_participant_identities(self, participant_identities: frozenset[str]) -> None:
         """Restrict SFU subscriptions and published output to the Matrix roster."""
@@ -906,6 +908,18 @@ class RealtimeVoiceBridge(VoiceSession):
                 self._connect_task = None
         self._apply_output_permissions()
         logger.info("call_sfu_connected", url=grant.url, identity=self._local_identity)
+
+    async def show_share(self, picture: bytes | None) -> None:
+        """Show one picture as our screen share in the call, or end the share for None."""
+        if picture is not None:
+            if self._room is None:
+                msg = "The call is not connected"
+                raise RuntimeError(msg)
+            if self._share is None:
+                self._share = ShareTrack(self._room)
+            await self._share.show(picture)
+        elif self._share is not None:
+            await self._share.stop()
 
     def _apply_output_permissions(self) -> None:
         """Allow only current Matrix call members to subscribe to our tracks."""
@@ -1173,6 +1187,8 @@ class RealtimeVoiceBridge(VoiceSession):
                 if audio_input is not None:
                     await audio_input.aclose()
             finally:
+                if self._share is not None:
+                    self._share.close()
                 if room is not None:
                     await room.disconnect()
 

@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from mindroom.matrix_rtc.call_backends import ResolvedVoiceBackend
     from mindroom.matrix_rtc.call_session import VoiceBridgeLike
     from mindroom.matrix_rtc.screen_share import ScreenShare
+    from mindroom.matrix_rtc.share_tools import ShowPicture
     from mindroom.matrix_rtc.voice_agent import CallVoiceAgentOptions
     from mindroom.matrix_rtc.ws_bridge import WebSocketVoiceBridge
     from mindroom.tool_system.plugins import ConfigPlugins
@@ -2180,6 +2181,7 @@ class CallManager:
             call_config=call_config,
             origin_context=origin_context,
             set_speaking_rate=set_speaking_rate,
+            show_share=bridge.show_share,
             on_session_terminated=lambda retryable: self._schedule_session_termination(
                 room,
                 bridge,
@@ -2201,6 +2203,7 @@ class CallManager:
         set_speaking_rate: Callable[[float], None],
         on_session_terminated: Callable[[bool], None],
         on_session_error: Callable[[str], None],
+        show_share: ShowPicture | None = None,
     ) -> _PreparedCallAgent:
         room_id = room.room_id
         tooling = None
@@ -2214,6 +2217,7 @@ class CallManager:
                 origin_context=origin_context,
                 set_speaking_rate=set_speaking_rate,
                 initial_speaking_rate=_effective_starting_speaking_rate(call_config, logical_call),
+                show_share=show_share,
             )
             transcript = CallTranscript.start(
                 agent_name=self._agent_name,
@@ -2690,6 +2694,7 @@ class CallManager:
         set_speaking_rate: Callable[[float], None] | None = None,
         initial_speaking_rate: float | None = None,
         screen_fence: asyncio.Event | None = None,
+        show_share: ShowPicture | None = None,
     ) -> CallAgentTooling:
         """Build agent tools with the sole caller as the Matrix requester."""
         enable_responder = call_config.backend in {"cascaded", "live"}
@@ -2734,6 +2739,7 @@ class CallManager:
             set_speaking_rate=set_speaking_rate,
             speaking_rate_bounds=call_config.speaking_rate_bounds,
             initial_speaking_rate=starting_rate,
+            show_share=show_share,
         )
 
     def _call_context_text(

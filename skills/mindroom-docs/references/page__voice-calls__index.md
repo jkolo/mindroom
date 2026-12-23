@@ -49,8 +49,9 @@ A calls-enabled agent shows `📞 Voice calls` in its Matrix presence status whe
 | `calls.profiles` | map of name to profile | `{}` | Reusable, complete voice pipelines; each has a `backend` and the fields below. |
 | `calls.agents` | map of agent name to profile name | `{}` | Each calls-enabled agent uses exactly one profile. A [`personal_agents`](https://docs.mindroom.chat/personal-agents/#voice-calls) template key gives every user's agent from that template the profile. |
 | `calls.livekit_service_url` | string | discovered | MatrixRTC authorization service URL to use instead of discovering it from the agent homeserver's `.well-known/matrix/client`. |
+| `calls.screen_share_tool` | string | none | Tool whose picture agents can [show live in a call](#watching-the-agents-browser). |
 
-`enabled` and `livekit_service_url` are global and cannot be set per agent.
+`enabled`, `livekit_service_url`, and `screen_share_tool` are global and cannot be set per agent.
 Profiles have no inherited defaults and credentials never fall back to another key, so a missing credential service leaves calls unavailable rather than using a different OpenAI key.
 Set a dedicated credential service when voice and chat use different OpenAI credentials.
 
@@ -118,6 +119,24 @@ During a call, the agent also gets a call-only `set_speaking_rate` tool so the c
 `realtime` and `cascaded` calls apply the new rate directly to the speech model for subsequent turns or segments (`0.25` to `1.5` on `realtime` and `gpt-realtime` TTS, or `0.25` to `4.0` on `/v1/audio/speech` TTS).
 `live` calls have no numeric speed parameter in OpenAI's Live API, so MindRoom translates `speed` (`0.25` to `1.5`) into a standing pacing instruction at startup, updates it mid-call via `session.instructions.append`, and re-applies mid-call adjustments after reconnects.
 On `live` profiles, `voice` can also be a custom voice object (`voice: {id: "voice_..."}`) instead of a built-in voice preset name.
+
+### Watching the agent's browser
+
+An agent can show the caller its browser tab, or any other picture one of its tools returns, as its screen share in the call.
+Set `calls.screen_share_tool` to the full name of that tool, including the server's prefix for an [MCP](https://docs.mindroom.chat/mcp/) tool:
+
+```yaml
+calls:
+  screen_share_tool: camoufox_screenshot
+```
+
+Then ask the agent to show you what it is doing.
+Every agent that has the tool gets `start_screen_share`, which takes the tool's own arguments, such as which tab to capture, and `stop_screen_share`.
+The agent shares one picture at a time and only what that call captures, so other tabs stay private.
+The picture refreshes up to about twice a second, without sound, and is encrypted like the agent's voice.
+An MCP server runs one call at a time by default, so the picture stands still while the agent's own action, such as loading a page, runs; raise the server's `max_concurrent_calls` if it can answer several calls at once.
+Sharing ends when the agent stops it, the tab closes, or the call ends.
+The two tools are missing when the agent does not have the configured tool, when that tool needs [approval](https://docs.mindroom.chat/tool-approval/), and in direct WebSocket calls, which carry no video.
 
 ## Choosing a backend
 
@@ -598,7 +617,8 @@ A lingering membership keeps the agent in the call, and counted as active work b
 
 ## Limitations
 
-- No outgoing video from the agent or generic screen or camera shares; [explicit sharing](#sharing-a-screen-or-camera-with-the-agent) requires the private `live` call path.
+- The agent sends no video other than [a tool's picture](#watching-the-agents-browser).
+- The agent cannot see a generic screen or camera share; [explicit sharing](#sharing-a-screen-or-camera-with-the-agent) requires the private `live` call path.
 - One human Matrix user per call, possibly on several devices.
 - Cascaded speech services must be OpenAI-compatible transcription and speech endpoints.
 - Legacy 1:1 `m.call.*` calls (non-MatrixRTC) are not supported.

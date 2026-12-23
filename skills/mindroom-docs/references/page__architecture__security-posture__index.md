@@ -117,6 +117,7 @@ Subsequent speech is withheld from transcript consumers for the rest of the logi
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, personal statuses, shared-directory membership, and contacts live in primary-only `tracking/`.
 Private workspace mount reservations also live in `tracking/`, and writes inside a reserved dedicated mount cannot activate the instance.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
+An agent's own [screen share](https://docs.mindroom.chat/voice-calls/#watching-the-agents-browser) repeats one tool call that passed the agent's tool policy, without running hooks or keeping a tool record for each refresh; only the call's roster can subscribe, and it ends once the caller may no longer use the agent.
 Dedicated Docker and Kubernetes workers mount only workspaces and shared directories.
 The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.
 The sidecar can create an unreserved root for a configured private agent under an already recorded requester scope, making the instance discoverable even without session state.

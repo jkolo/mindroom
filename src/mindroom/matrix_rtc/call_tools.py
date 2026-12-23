@@ -77,6 +77,7 @@ from mindroom.matrix_rtc.screen_share import (
     native_control_requested,
     verified_caller_turn,
 )
+from mindroom.matrix_rtc.share_tools import CallShare
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse
 from mindroom.message_target import MessageTarget
 from mindroom.providers.names import ROUTE_PROVIDERS
@@ -112,6 +113,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
+    from mindroom.matrix_rtc.share_tools import ShowPicture
     from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage, RealtimeCallUsage
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.session_storage.store import ConversationStore
@@ -230,6 +232,18 @@ def _append_call_toolkit(build: AgentBuild, toolkit: AdaptedToolkit) -> AgentBui
         build,
         spec=replace(build.spec, toolkits=(*build.spec.toolkits, replace(toolkit, functions=functions))),
     )
+
+
+def _with_call_share(build: AgentBuild, share: CallShare | None, config: Config, *, agent_name: str) -> AgentBuild:
+    """Attach the screen share tools when the agent can call ``calls.screen_share_tool`` itself during a call."""
+    source_name = config.calls.screen_share_tool
+    if share is None or source_name is None:
+        return build
+    source = build.spec.functions.get(source_name)
+    if source is None or _function_requires_text_chat(source, config, agent_name=agent_name):
+        logger.info("call_share_unavailable", tool=source_name, agent=agent_name)
+        return build
+    return _append_call_toolkit(build, share.toolkit(source, build.tool_policy))
 
 
 async def _save_call_usage(
@@ -509,6 +523,7 @@ class _CallAgentCache:
     active_model_name: str | None
     instructions_room_id: str | None = None
     extra_toolkits: tuple[AdaptedToolkit, ...] = ()
+    share: CallShare | None = None
     build: tuple[AgentBuild, frozenset[str]] | None = None
     knowledge_identity: tuple[int, ...] = ()
     ai_tag_cap: frozenset[str] | None = None
@@ -621,6 +636,7 @@ class _CallAgentCache:
         )
         for toolkit in self.extra_toolkits:
             build = _append_call_toolkit(build, toolkit)
+        build = _with_call_share(build, self.share, config, agent_name=self.agent_name)
         return _refuse_text_chat_functions(
             _spoken(build),
             config,
@@ -651,6 +667,7 @@ async def build_call_tools(
     set_speaking_rate: Callable[[float], None] | None = None,
     speaking_rate_bounds: tuple[float, float] = REALTIME_SPEAKING_RATE_BOUNDS,
     initial_speaking_rate: float = 1.0,
+    show_share: ShowPicture | None = None,
 ) -> CallAgentTooling:
     """Materialize the agent for the selected voice backend.
 
@@ -692,6 +709,7 @@ async def build_call_tools(
         speaking_rate_bounds,
         initial_speaking_rate,
     )
+    share = CallShare(show_share, authorize_operation) if show_share is not None else None
     if enable_responder:
         voice_enrichment_items: tuple[EnrichmentItem, ...] = ()
         if voice_instructions:
@@ -720,6 +738,7 @@ async def build_call_tools(
             active_model_name=active_model_name,
             instructions_room_id=resolved_instructions_room_id,
             extra_toolkits=(speaking_rate_toolkit,) if speaking_rate_toolkit is not None else (),
+            share=share,
         )
         responder = functools.partial(
             _run_call_agent,
@@ -745,7 +764,7 @@ async def build_call_tools(
             execution_identity=execution_identity,
             responder=responder,
             finalize_spoken_response=response_tracker.finalize if reconcile_spoken_response else None,
-            close=response_tracker.wait_for_settlements,
+            close=functools.partial(_close_call, share, response_tracker.wait_for_settlements),
             get_system_prompt=agent_cache.get_system_prompt,
             screen_available=lambda: (
                 agent_cache.build[0].spec.model.capabilities.live_screen
@@ -800,6 +819,7 @@ async def build_call_tools(
     )
     if speaking_rate_toolkit is not None:
         build = _append_call_toolkit(build, speaking_rate_toolkit)
+    build = _with_call_share(build, share, config, agent_name=agent_name)
     # Paid helper tools, such as claude_agent, record their usage in the call's ledger for the caller.
     usage_owner = _call_usage_owner(
         agent_name,
@@ -840,9 +860,18 @@ async def build_call_tools(
         tools=tuple(tools),
         instructions=_call_instructions(build, room_enrichment),
         execution_identity=execution_identity,
-        close=connections.close,
+        close=functools.partial(_close_call, share, connections.close),
         matrix_message_available=_matrix_message_available_during_call(build),
     )
+
+
+async def _close_call(share: CallShare | None, close_rest: Callable[[], Awaitable[None]]) -> None:
+    """Stop refreshing a share, then close what the call's tools hold."""
+    try:
+        if share is not None:
+            await share.close()
+    finally:
+        await close_rest()
 
 
 @dataclass

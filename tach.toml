@@ -9504,6 +9504,7 @@ depends_on = [
 path = "mindroom.matrix_rtc.call_tools"
 depends_on = [
     "mindroom.matrix_rtc.screen_share",
+    "mindroom.matrix_rtc.share_tools",
     "mindroom.desktop.client",
     "mindroom.matrix_rtc.live_control",
     "mindroom.matrix_rtc.live_desktop",
@@ -9721,6 +9722,7 @@ path = "mindroom.matrix_rtc.voice_agent"
 depends_on = [
     "mindroom.llm",
     "mindroom.matrix_rtc.realtime_tts",
+    "mindroom.matrix_rtc.share_track",
     "mindroom.tool_system.dependencies",
     "mindroom.background_tasks",
     "mindroom.logging_config",
@@ -9758,6 +9760,23 @@ visibility = ["mindroom.matrix_rtc.audio_process", "mindroom.matrix_rtc.call_man
 path = "mindroom.matrix_rtc.screen_track"
 depends_on = ["mindroom.matrix_rtc.screen_share"]
 visibility = ["mindroom.matrix_rtc.live_voice_agent"]
+
+[[modules]]
+path = "mindroom.matrix_rtc.share_track"
+depends_on = []
+visibility = ["mindroom.matrix_rtc.share_tools", "mindroom.matrix_rtc.voice_agent"]
+
+[[modules]]
+path = "mindroom.matrix_rtc.share_tools"
+depends_on = [
+    "mindroom.matrix_rtc.share_track",
+    "mindroom.background_tasks",
+    "mindroom.logging_config",
+    "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.invocation",
+    "mindroom.tool_system.tool_function",
+]
+visibility = ["mindroom.matrix_rtc.call_tools"]
 
 [[modules]]
 path = "mindroom.matrix_rtc.audio_protocol"
@@ -10647,6 +10666,7 @@ depends_on = [
 path = "mindroom.tool_system.context_scope"
 depends_on = []
 visibility = [
+    "mindroom.matrix_rtc.share_tools",
     "mindroom.turns.interactive_answers",
     "mindroom.memory.functions",
     "mindroom.execution_preparation",

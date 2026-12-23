@@ -198,6 +198,7 @@ class FakeBridge:
         self.frame_keys: list[tuple[str, bytes, int]] = []
         self.agent_options: CallVoiceAgentOptions | None = None
         self.speaking_rates: list[float] = []
+        self.shared: list[bytes | None] = []
         self.closed = False
         self.close_count = 0
         self.roster_vacated = False
@@ -226,6 +227,10 @@ class FakeBridge:
     def set_speaking_rate(self, rate: float) -> None:
         """Record a speaking-rate adjustment."""
         self.speaking_rates.append(rate)
+
+    async def show_share(self, picture: bytes | None) -> None:
+        """Record a shared picture."""
+        self.shared.append(picture)
 
     async def aclose(self) -> None:
         """Record the close."""
@@ -8828,6 +8833,7 @@ async def test_manager_wires_profile_speed_custom_voice_and_speaking_rate_callba
     assert callable(callback)
     callback(1.1)
     assert bridge.speaking_rates == [1.1]
+    assert captured_kwargs["show_share"] == bridge.show_share
 
     options = bridge.agent_options
     assert options is not None

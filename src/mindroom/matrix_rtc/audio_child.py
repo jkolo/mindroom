@@ -108,6 +108,12 @@ class _AudioChild:
             self._request(message["id"], self._bridge.start_agent(self._agent_options(message)))
         elif kind == "SetSpeakingRate":
             self._bridge.set_speaking_rate(message["speed"])
+        elif kind == "ShowShare":
+            picture = message["picture"]
+            self._request(
+                message["id"],
+                self._bridge.show_share(base64.b64decode(picture) if picture is not None else None),
+            )
         elif kind in {"RespondResult", "RespondError"}:
             self._resolve_response(message)
         elif kind == "Close":

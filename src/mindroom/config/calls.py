@@ -221,6 +221,13 @@ class CallsConfig(BaseModel):
         default=None,
         description="Same-server MatrixRTC authorization service URL override (otherwise discovered from .well-known)",
     )
+    screen_share_tool: _NonBlankStr | None = Field(
+        default=None,
+        description=(
+            "Name of a tool that returns a picture, such as a browser's screenshot tool; an agent that has it can show "
+            "that picture live as its screen share in Element Call voice calls"
+        ),
+    )
     transcripts: CallTranscriptsConfig = Field(
         default_factory=CallTranscriptsConfig,
         description="Transcripts of calls between people in rooms with a MindRoom account",
