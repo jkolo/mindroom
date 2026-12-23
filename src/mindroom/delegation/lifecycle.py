@@ -49,6 +49,7 @@ from mindroom.delegation.parent_updates import ParentChannelState, scoped_parent
 from mindroom.delegation.personas import caller_toolkit_names
 from mindroom.delegation.records import DelegationRecordLimitError
 from mindroom.delegation.sessions import (
+    SUBAGENT_STORAGE_CHANGED,
     PausedChildTools,
     load_paused_child_tools,
     reserve_subagent_turn,
@@ -63,6 +64,7 @@ from mindroom.delegation.state import (
 from mindroom.delegation.steering import format_steering_message
 from mindroom.delegation.storage import (
     delegation_storage_config,
+    delegation_storage_matches,
     freeze_delegation_storage,
     open_child_storage,
     read_child_predecessor_calls,
@@ -118,12 +120,13 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.activity import SubagentSink
+    from mindroom.delegation.forking import SubagentForkCut
     from mindroom.delegation.state import DelegationTerminalStatus, SubagentPersona
     from mindroom.delegation.steering import SteeringChannel
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import TurnCompleted
-    from mindroom.llm.runs import AnyRunRecord, ProviderCalls
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.control import JobControl
     from mindroom.tool_system.output_files import ToolOutputFileRequest
@@ -205,8 +208,6 @@ class ChildRunObservation:
     # ends, a cut-off one too; what an attempt that hands over no terminal record, such as a cancelled one, used is
     # read here. Another run's loop in this context, such as a turn one of the child's tools runs, never replaces it.
     running: RunRecord | None = None
-    # Keep the billed predecessor calls priced at approval admission in subsequent cumulative readings.
-    earlier_calls: Decoded[ProviderCalls] | None = None
     # Keep the original chunks for redaction at the listener: a credential can span multiple text deltas.
     activity: str | None = ""
     # The ID the child's turn carries in its hooks and tool calls, also across a continuation that starts a new run.
@@ -730,10 +731,8 @@ def _price_child(
     child.cost_usd = sum(known) if known else None
     child.own_cost_unknown = own_unknown
     child.subagents_cost_unknown |= received.unknown
-    if (observation := running_child_run()) is not None and observation.child is child:
-        observation.earlier_calls = response.prior_provider_calls
-        if budget is not None:
-            budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
+    if budget is not None and (observation := running_child_run()) is not None and observation.child is child:
+        budget.record_spend(child.delegation_id, own_usd, is_child=True, unknown=own_unknown)
     return tokens, own_usd
 
 
@@ -1241,8 +1240,8 @@ def reauthorize_child(
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None,
 ) -> Config | str:
-    """Recheck a started child's saved model and caller's grant against live policy."""
-    return authorize_delegation(
+    """Recheck a started child's saved model, storage scope, and caller's grant against live policy."""
+    authorized = authorize_delegation(
         child.caller_agent_name,
         child.child_agent_name,
         task,
@@ -1253,6 +1252,9 @@ def reauthorize_child(
         saved_model=child.requested_model_name,
         grant=delegation_grant(child),
     )
+    if not isinstance(authorized, str) and not delegation_storage_matches(authorized, child.storage_bindings):
+        return SUBAGENT_STORAGE_CHANGED
+    return authorized
 
 
 def reload_stopped_child_result(child: DelegationChild, response: RunRecord) -> str | None:
@@ -1505,28 +1507,35 @@ def prepare_child_turn(
     parent_requirement_id: str = "",
     title: str = "",
     max_cost_usd: float | None = None,
+    fork: SubagentForkCut | None = None,
 ) -> DelegationChild:
     """Prepare the same scoped fresh/follow-up turn for direct and native callers.
 
-    A follow-up keeps the title, mode, persona, and worker choice of the child it continues, and its requested model, checked
-    again against the owner's budget.
+    A follow-up keeps the child's title, mode, persona, and worker choice. It keeps the requested model unless
+    the caller names another; either choice is checked against the owner's budget.
     """
     delegation_id = uuid4().hex
     if previous is None:
         session_id = f"delegate:{caller_name}:{agent_name}:{delegation_id}"
         identity = replace(owner, agent_name=agent_name, session_id=session_id)
         subagent_id, previous_delegation_id = delegation_id, None
+        forked_from_subagent_id = fork.source_subagent_id if fork is not None else None
+        forked_at_turn = fork.at_turn if fork is not None else None
+        bindings = fork.storage_bindings if fork is not None else {}
     else:
         session_id = previous.session_id
         identity = child_execution_identity(previous)
         subagent_id, previous_delegation_id = previous.subagent_id, previous.delegation_id
-        model, agent_mode, persona = previous.requested_model_name, previous.agent_mode, previous.persona
+        model = previous.requested_model_name if model is None else model
+        agent_mode, persona = previous.agent_mode, previous.persona
         dedicated_worker, worker_resource_profile, worker_sandbox = (
             previous.dedicated_worker,
             previous.worker_resource_profile,
             previous.worker_sandbox,
         )
         title = previous.title
+        bindings = previous.storage_bindings
+        forked_from_subagent_id, forked_at_turn = previous.forked_from_subagent_id, previous.forked_at_turn
     # Each turn checks the budget against the requested model, so a follow-up recovers once spend is under the cap.
     with team_ai_policy_scope(live_delegation_config(config), (caller_name, agent_name)):
         turn_model = resolve_turn_model(
@@ -1556,13 +1565,15 @@ def prepare_child_turn(
         subagent_id=subagent_id,
         previous_delegation_id=previous_delegation_id,
         parent_requirement_id=parent_requirement_id,
-        storage_bindings=freeze_delegation_storage(config, (caller_name, agent_name)),
+        storage_bindings=bindings or freeze_delegation_storage(config, (caller_name, agent_name)),
         agent_mode=agent_mode,
         persona=persona,
         dedicated_worker=dedicated_worker,
         worker_resource_profile=worker_resource_profile,
         worker_sandbox=worker_sandbox,
         workflow_fork_policy=previous.workflow_fork_policy if previous is not None else None,
+        forked_from_subagent_id=forked_from_subagent_id,
+        forked_at_turn=forked_at_turn,
         max_cost_usd=max_cost_usd,
     )
 
