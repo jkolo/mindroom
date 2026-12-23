@@ -23,7 +23,6 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.ai import ai_response
 from mindroom.approval.execution import AgentApprovalExecution
-from mindroom.approval.resume import ResumeRunner
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.delegation.cost import (
@@ -68,6 +67,7 @@ from tests.approval_continuation_helpers import approval_continuation, decided_c
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.session_continuation import SessionContinuation
 from tests.support.turn_mocks import make_turn_context
 from tests.team_turn_helpers import collect_team_reply
 from tests.turn_model_helpers import team_member_models, turn_model
@@ -109,6 +109,13 @@ def direct_failure_text(result: object) -> str:
     assert result.is_error
     assert result.counts_as_tool_failure
     return result.content
+
+
+def subagent_id_from_result(result: object) -> str:
+    """Read the stable handle from a successful delegation's receipt."""
+    assert isinstance(result, str), result
+    receipt = json.loads(result)["receipt"]
+    return receipt.rsplit("Subagent ID: ", 1)[1].strip()
 
 
 def _runtime_paths(storage_path: Path) -> RuntimePaths:
@@ -478,7 +485,7 @@ class PausedParent:
     record: RunRecord
     store: ConversationStore
     session: ConversationSession
-    runner: ResumeRunner
+    runner: SessionContinuation
 
 
 async def pause_parent(
@@ -521,7 +528,7 @@ async def pause_parent(
             record = event.record
     assert record is not None
     assert record.status is RunStatus.paused, record.status
-    runner = ResumeRunner(
+    runner = SessionContinuation(
         build=build,
         config=config,
         runtime_paths=runtime_paths,

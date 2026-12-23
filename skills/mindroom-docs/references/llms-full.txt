@@ -14804,6 +14804,7 @@ Older bridges without stable targeting support the read actions and `start`, `st
 On the host or with stable targeting on the desktop, `snapshot()` returns `ai` or `aria` format with a full element ref list by default (pass `diff=True` for a compact incremental diff against the previous snapshot) that later `act()` and `screenshot()` calls can use, and `tabs()` returns stable `targetId` handles for tab-bound actions (`snapshot`, `screenshot`, `console`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act`).
 If the accessibility snapshot is unavailable, the DOM fallback may omit frames, shadow DOM, and expanded or collapsed states.
 Standalone snapshot responses report this under `warning`; `act()` observations report it under `snapshotWarning`.
+These fields also warn when an iframe could not be read and may be missing from the accessibility snapshot.
 `act()` takes `request.kind` set to `click`, `type`, `press`, `hover`, `drag`, `select`, `fill`, `scroll`, `resize`, `wait`, `evaluate`, `batch`, or `close`.
 `scroll` accepts `direction` (`up`, `down`, `left`, or `right`), optional `pages` (default `1`, up to `10`), and an optional container `ref` (scrolling the nearest scrollable ancestor when needed).
 `batch` runs up to 10 pre-validated steps (`click`, `fill`, `type`, `press`, `select`, `scroll`, `wait`, `hover`) in one tool call and stops on the first error. Host batch failures include partial progress and a recovery snapshot when available.
@@ -15684,10 +15685,12 @@ The tool uses normal [tool approvals](https://docs.mindroom.chat/tool-approval/)
 
 Select a counterpart by its root or reply event ID.
 `room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
-The original human requester must be joined to both unencrypted rooms.
-The requester and everyone in the output audience, including managed agents, must be able to read the linked roots and their markers.
+Links work within or across encrypted and unencrypted rooms.
+The original human requester must be joined to both rooms.
+The linked roots and markers must fall within the Matrix history visibility of the requester and everyone in the output audience, including managed agents.
 An unfiltered list can omit links whose peers cannot be verified.
 A filtered list returns an error if the selected pair cannot be verified.
+In an encrypted room, only the newest 300 references to a thread root are read, so an older link in a thread with many scheduled runs or poll votes is neither listed nor unlinked.
 Contact rooms are excluded.
 Pasted URLs and forks do not create links.
 
@@ -18289,7 +18292,7 @@ These built-in tools let an agent hand tasks to other agents, publish reports th
 
 ## Tools On This Page
 
-- [`delegate`](#delegate) - Run a configured agent as a fresh subagent and wait for its answer.
+- [`delegate`](#delegate) - Run, fork, or continue a subagent.
 - [`report_publishing`](#report_publishing) - Publish workflow reports or workspace static sites through revocable public links.
 - [`config_manager`](#config_manager) - Inspect and patch the full configuration, and create, update, or validate agents and teams.
 - [`self_config`](#self_config) - Let an agent read and update only its own configuration.
@@ -18358,7 +18361,7 @@ run_subagent(
     task: str,
     agent_name: str | None = None,
     model: str | None = None,
-    minimal: bool = False,
+    minimal: bool | None = None,
     system_prompt: str | None = None,
     tools: list[str] | None = None,
     skills: list[str] | None = None,
@@ -18368,15 +18371,18 @@ run_subagent(
     resource_profile: Literal["small", "standard", "large"] | None = None,
     *,
     title: str,
+    fork_of: str | None = None,
+    at_turn: int | None = None,
 ) -> str
-continue_subagent(subagent_id: str, message: str) -> str
+continue_subagent(subagent_id: str, message: str, model: str | None = None) -> str
 ```
 
 The child starts with no history from the caller's conversation but keeps its own configured tools, workspace, memory, and tool policy.
 Include the relevant facts, constraints, and expected output in `task`, because the child cannot see the caller's conversation.
 `title` (keyword-only) names the run in a few words for people watching it, such as MindRoom Chat's background jobs bar; it must not be blank, it is shown on one line of at most 80 characters, and follow-ups keep it. Every call must pass it, including calls through `mindroom-agent` and the MCP gateway, which refuse a call without it as invalid arguments.
 Omitting `agent_name` selects the caller itself, which still requires its own name in `delegate_to`.
-Set `model` to an alias from `models:`, or `name@level` for one of its [reasoning levels](https://docs.mindroom.chat/configuration/models/#reasoning-levels), to override the child's model for that session; it takes precedence over thread and room model choices, and omitting it uses normal model selection.
+Set `model` to an alias from `models:`, or `name@level` for one of its [reasoning levels](https://docs.mindroom.chat/configuration/models/#reasoning-levels), to override the child's model; it takes precedence over thread and room model choices.
+A fresh child without `model` uses normal model selection.
 Set `minimal=True` to run the child in [minimal mode](https://docs.mindroom.chat/tools/agent-cli/#minimal-subagents), which saves tokens when the child does not need its full system prompt.
 Set `dedicated_worker=True` to run the child's worker tools in a worker of its own; see [Dedicated Workers](#dedicated-workers).
 The caller waits for the child to finish and receives its answer, a stable `Subagent ID`, and an audit reference.
@@ -18390,7 +18396,9 @@ Both calls accept the standard `mindroom_output_path` argument described in [Exe
 
 Use `continue_subagent` with the returned ID to send a follow-up into the same child session after its previous turn returns.
 The ID works across parent turns and restarts, but only for the same caller, requester, and originating conversation.
-Follow-ups keep the child's history, model, and mode, and recheck current permissions.
+Follow-ups keep the child's history and mode and recheck current permissions.
+Pass `model` to switch that child from this turn on without changing the conversation's model; omit it to keep the child's model.
+Both tools enforce the caller's [allowed subagent models](https://docs.mindroom.chat/configuration/agents/).
 A follow-up sent while the child is still running or awaiting approval is refused; finish that turn first.
 If MindRoom restarts while a child works as a background job, the child continues on its own after the restart, from the work it had done and under the same job.
 MindRoom runs none of its calls again, and the child is told which calls finished so that it does not repeat them.
@@ -18403,6 +18411,21 @@ So is a child whose agent left the room meanwhile, or whose requester's room acc
 The 10 minutes start once the agent's bot has finished its first sync after the restart and found the access unresolved, so a job whose bot never finishes that sync stays waiting.
 Until the job ends, a follow-up to that child is refused as busy.
 A child turn that runs inside its parent's reply is reported as interrupted instead of being rerun; a pending approval of a child running as a background job is denied, and one that paused its parent's reply stays pending.
+
+Use `run_subagent(fork_of=<subagent_id>, ...)` to try another direction without changing the source.
+It copies all completed turns by default; pass `at_turn=1` to copy only through the first completed turn.
+If a stop or restart cut a turn short but its work was kept in the child's history, it counts as a turn and the fork copies it.
+Name the source's agent in `agent_name` unless it is the caller itself.
+A fork uses the worker options of its own call.
+To fork out of a sandbox, pass `dedicated_worker=False` or `sandbox=False`.
+The fork keeps the source's model, mode, and persona unless you override them.
+Passing `system_prompt`, `tools`, `skills`, `knowledge`, or `profile` replaces the source's persona as a whole.
+The fork's model reads the copied history within its usual [history limits](https://docs.mindroom.chat/configuration/history/), so a model with a small context window may not see all of it.
+The source must be settled and belong to the same caller, requester, and conversation.
+A session forked by a workflow script cannot be forked this way.
+If the selected history is unavailable, compacted, pruned, has a provider checkpoint, or is missing tool results or media, the fork is refused rather than starting with partial history.
+Try an earlier cut if only later turns have missing content, or start a fresh child with the context it needs.
+A fork copies messages, not files: a dedicated worker or sandbox starts fresh, with any explicitly shared workspace or mounts still shared.
 
 ```python
 run_subagent(
@@ -18421,6 +18444,15 @@ run_subagent(
 continue_subagent(
     subagent_id="<returned-subagent-id>",
     message="Now assess how your recommendation changes with multiple hosts.",
+    model="sonnet",
+)
+
+run_subagent(
+    agent_name="research",
+    fork_of="<returned-subagent-id>",
+    at_turn=1,
+    title="Revisit queue tradeoffs",
+    task="Reevaluate the decision for a read-heavy queue.",
 )
 ```
 
@@ -18428,6 +18460,7 @@ Common errors:
 
 - `Cannot delegate to '<name>'. Allowed subagents: ...` - the target is not in the caller's `delegate_to`.
 - `Cannot delegate to '<name>': that agent is not allowed to reply to you.` - the requester is not allowed to use the target agent under its [access settings](https://docs.mindroom.chat/authorization/).
+- `at_turn` requires `fork_of` and a positive number no higher than the number of completed turns.
 - `Cannot delegate: Unknown model '<model>'. Available models: ...` - `model` is not an alias in `models:`.
 - `Cannot delegate: the maximum delegation depth was reached.` - the chain of subagents is already 3 deep.
 - `Subagent ID prefix "<prefix>" matches several subagents in this conversation: <id1>, <id2>. Pass the full ID.` - the prefix matched more than one of this caller's subagents in the conversation.
@@ -21028,10 +21061,10 @@ Counts report only the visible results returned.
 `thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
 It does not copy thread tags to the destination.
 Tags stay on the source thread, where resolving it ends any active snooze.
-Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms and both rooms verified as unencrypted.
-The bot’s membership and ability to decrypt an event do not establish that the requester or the output audience has the historical keys.
-Agent reads and writes still require the requester and output audience to be able to read both roots and any markers used to verify the link.
+Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms.
+Agent reads and writes verify that both roots and the markers used as evidence fall within the requester’s and output audience’s Matrix history visibility, not that those users have the historical encryption keys.
 V2 link markers record the opposite room ID and thread root ID in room history without copying message text.
+A link from an encrypted room to an unencrypted room stores the encrypted room’s ID and thread root ID in the clear in the unencrypted room.
 Unlink markers carry no peer selectors, and MindRoom mirrors them only where the audience could read the original marker.
 Contact rooms are excluded.
 
@@ -21326,7 +21359,7 @@ Its scripts run in a dedicated worker when a worker backend is configured, and n
 Without a worker backend they run as a child process of the primary, as the primary's operating-system user, only on Linux and only when `defaults.allow_shell_without_worker` is `true` or the sandbox mode is local; that is the operator's existing statement that code may run there ([Workflows](https://docs.mindroom.chat/tools/workflows/#where-the-script-runs)).
 Scheduled `script_check` triggers (`triggers_write(action="watch_script", ...)`) keep `triggers` at `executes_code=False` so `triggers`-only agents never gain code execution or workspace write authority.
 Authoring a `script_check` trigger requires `triggers.enabled`, `reactive_enabled`, and `script_check_enabled`, an agent configured with `triggers` plus `script` or `workflow`, a direct-agent Matrix turn (refusing team-transport authoring, unattended automation including router-relayed scheduled turns tracked via `com.mindroom.automation_origin`, event-source watch turns, tool-filtered turns, tool-restricted personas, detached or background-script/workflow contexts, and non-Matrix turns), and a supported runtime.
-Only CPython checks require the same process placement as `workflow`; `auto` preserves a dedicated worker when configured, while Monty does not need CPython placement and exposes no direct host file, network, or process access to guest code.
+Only CPython checks require the same process placement as `workflow`; Monty exposes no direct host file, network, or process access to guest code.
 An `update` with `source` or `path` replaces a script check's code only from a human turn with its executing agent in its source room.
 `watch_script` and code-bearing `update` calls are judged under `script_write` approval rules and cannot receive timed approval grants; metadata-only updates do not inherit those rules.
 Each tick uses the runtime saved at authoring, without mid-tick fallback, and rechecks policy, applicable process placement, executing-agent capability, live owner membership in the source room, and owner reply authority.
@@ -25775,14 +25808,15 @@ See [Code Mode](https://docs.mindroom.chat/tools/code-mode/#choose-the-right-pyt
 
 Set `triggers.script_check_runtime` to choose how new or replaced checks run.
 
-- `auto`: keeps CPython on dedicated Docker or Kubernetes workers; otherwise tries Monty and uses CPython only if the source cannot load in Monty and existing placement permits CPython.
+- `auto`: tries Monty first on every deployment and uses CPython only if Monty is unavailable or cannot load the source, and placement permits CPython.
+  Bare uses of `state` (such as `if not state` or `len(state)`) and imports that Monty cannot load, even inside `check()`, also send a check to CPython when placement permits it.
 - `monty`: uses the Python subset from the `python-sandbox` extra on Linux and macOS, without a dedicated worker for the check itself.
 - `worker`: uses CPython on a supported dedicated worker, or in Linux local mode when `defaults.allow_shell_without_worker: true` or explicit local mode permits it.
 
 Monty checks cannot access the host filesystem or network directly; use permitted `tool()` calls instead.
 The runtime is saved when the watch is created or its code is replaced and never changed during a tick; existing watches without a saved runtime keep using CPython.
 
-`watch_script` reports the second consecutive poll failure; [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) posts a passive notice on the first.
+`watch_script` and [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) report the second consecutive poll failure.
 For a deterministic script failure, MindRoom can wake the executing agent if it is also the target, the rooms match, and the target is not draft-only.
 The agent may diagnose the redacted error and propose a fix or disablement, but cannot edit the trigger; confirm the proposal in a human reply.
 After two such wakes without a successful tick (including across edits and re-enables), further failures produce passive notices.
@@ -26194,7 +26228,8 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
   Webhook-backed watches schedule follow-up checks while an otherwise passing result is waiting for mergeability to resolve, a new head to settle, or an active suite to finish.
   CI notifications fire only for subsequent transitions, not for the seeded baseline.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
-- **Health notices:** Both delivery modes post passive failure and recovery notices for GitHub poll errors, even when the successful poll closes the watch.
+- **Health notices:** Both delivery modes post a passive notice on the second consecutive GitHub poll failure and a recovery notice on the next successful poll, even if it closes the watch.
+  An isolated failure and its recovery are silent.
 - **Auto-disable (`pr_closed`):** When `auto_disable_on_close=True` (default), closing or merging the PR disables the watch with `disabled_reason="pr_closed"` once any terminal firing settles (or immediately if close/merge is not subscribed). Retired `pr_closed` watches do not consume `max_reactive_triggers_per_owner` or `max_github_pr_watches_per_owner`, and re-enabling enforces both quotas and silently re-seeds the checkpoint.
 
 External event-source watch turns cannot change triggers, create or change schedules, run pre-approved calls, or mint callbacks. They can still use granted read tools, including listing schedules. Slack watch turns also cannot write to Slack.

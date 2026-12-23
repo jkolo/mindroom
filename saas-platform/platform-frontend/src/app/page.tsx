@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { Fragment, type CSSProperties, type ReactNode, useEffect, useRef, useState } from 'react'
 import { DarkModeToggle } from '@/components/DarkModeToggle'
+import { HouseFilm } from '@/components/landing/HouseFilm'
 import { PaintedHouse } from '@/components/landing/PaintedHouse'
 import { ProductFilm } from '@/components/landing/ProductFilm'
 import { ProductPreview } from '@/components/landing/ProductPreview'
@@ -524,10 +525,10 @@ export default function LandingPage() {
         </div>
       </nav>
 
-      <section className="paint relative -mt-[72px] overflow-hidden bg-[#b99ed4] [--house-ground:#382c26] dark:bg-[#10102e] dark:[--house-ground:#251e1c]">
+      <section className="paint relative -mt-[72px] overflow-hidden bg-[#b99ed4] dark:bg-[#10102e]">
         <div className="relative flow-root lg:min-h-[max(49.5vw,min(100svh_-_62px,72vw))]">
-          <div className={`${containerClass} pointer-events-none relative z-10`}>
-            <div className="pointer-events-auto pt-28 lg:w-[min(590px,42vw)] lg:pb-10">
+          <div className={`${containerClass} relative z-10`}>
+            <div className="pt-28 lg:w-[min(590px,42vw)] lg:pb-10">
               <h1 className={`${titleClass} text-[clamp(2.6rem,4.45vw,4.35rem)]`}>
                 AI agents that know you and your work, in a chat app anyone can use.
               </h1>
@@ -547,12 +548,13 @@ export default function LandingPage() {
                 <a href={githubUrl} target="_blank" rel="noopener noreferrer" className={`${heroCtaClass} ${secondaryCtaClass}`}>
                   View on GitHub
                 </a>
+                <HouseFilm className={`${heroCtaClass} ${secondaryCtaClass}`} />
               </div>
             </div>
           </div>
           <PaintedHouse />
         </div>
-        <div className="paint bg-(--house-ground) text-[0.9375rem] font-[550] text-cream [--focus-ring:var(--color-cream)]">
+        <div className="paint bg-[#382c26] text-[0.9375rem] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#251e1c]">
           <div className={`${containerClass} flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pt-[18px] pb-[22px]`}>
             <ul className="flex flex-wrap gap-x-7 gap-y-2">
               {heroFacts.map((fact) => <li key={fact}>{fact}</li>)}
