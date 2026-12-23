@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.invocation import ToolCall, ToolNext
 
 _CONTEXT = ToolCallContext(run_id="call:voice", session_id="call", user_id=tools.REQUESTER)
+_SHARED = "The caller now sees it live. Keep it open until they have seen enough, also after this task."
 _TAB_SCHEMA = {
     "type": "object",
     "properties": {"tab_id": {"type": "string"}, OUTPUT_PATH_ARGUMENT: {"type": "string"}},
@@ -106,8 +107,8 @@ def browser(monkeypatch: pytest.MonkeyPatch) -> _Browser:
 @pytest.mark.asyncio
 async def test_share_plays_the_tabs_video_until_the_agent_stops_it(browser: _Browser) -> None:
     """Starting passes the agent's tool policy once, and another tab replaces the first without a gap."""
-    assert await browser.call(browser.start, tab_id="t1") == (True, "The caller now sees it live.")
-    assert await browser.call(browser.start, tab_id="t2") == (True, "The caller now sees it live.")
+    assert await browser.call(browser.start, tab_id="t1") == (True, _SHARED)
+    assert await browser.call(browser.start, tab_id="t2") == (True, _SHARED)
     assert browser.shown == [browser.tabs["t1"], browser.tabs["t2"]]
     assert browser.policy_calls == ["browser_live_view", "browser_live_view"]
 
@@ -158,11 +159,12 @@ async def test_share_ends_when_the_caller_loses_authorization(browser: _Browser)
 
 @pytest.mark.asyncio
 async def test_a_call_that_ends_leaves_no_watch_behind(browser: _Browser) -> None:
-    """Closing stops the authorization checks, and a start that was still running cannot begin others."""
+    """Closing stops the authorization checks, and a start that was still running leaves neither them nor a video."""
     await browser.call(browser.start, tab_id="t1")
     await browser.share.close()
     checks = browser.authorizations
     assert await browser.call(browser.start, tab_id="t1") == (False, "The call has ended.")
+    assert browser.shown == [browser.tabs["t1"], browser.tabs["t1"], None]
     await asyncio.sleep(0.01)
     assert browser.authorizations == checks
 
@@ -202,6 +204,7 @@ class _LiveVideo:
 
     def __init__(self) -> None:
         self.pictures: dict[str, queue.Queue[tuple[int, int] | None]] = {}
+        self.opened: list[str] = []
         self.closed: list[str] = []
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -213,6 +216,11 @@ class _LiveVideo:
         for size in sizes:
             self.pictures[f"/{name}"].put(size)
         return f"http://127.0.0.1:{self._server.server_port}/{name}"
+
+    def left(self, name: str) -> bool:
+        """Send another picture; return whether the viewer has gone, which only sending can show."""
+        self.pictures[f"/{name}"].put((32, 20))
+        return f"/{name}" in self.closed
 
     def close(self) -> None:
         for pictures in self.pictures.values():
@@ -227,11 +235,12 @@ class _LiveVideo:
             def do_GET(self) -> None:
                 self.send_response(200)
                 self.end_headers()
+                live.opened.append(self.path)
                 pictures = live.pictures[self.path]
                 size = pictures.get()
                 assert size is not None
                 options = {"live": "1", "cluster_time_limit": "1", "flush_packets": "1"}
-                with suppress(OSError), av.open(self.wfile, "w", format="matroska", options=options) as output:
+                with suppress(av.FFmpegError), av.open(self.wfile, "w", format="matroska", options=options) as output:
                     video = output.add_stream("libvpx", rate=25, options={"deadline": "realtime", "lag-in-frames": "0"})
                     context = video.codec_context
                     context.width, context.height, context.pix_fmt = *size, "yuv420p"
@@ -315,9 +324,7 @@ async def test_share_track_plays_a_video_as_one_screen_share(sources: list[_Sour
     await track.show(live.video("second", (32, 20)))
     publish.assert_awaited_once()
     assert sources[0].frames[-1] == (32, 20)
-    live.pictures["/first"].put((64, 40))
-    live.pictures["/first"].put(None)
-    await _until(lambda: "/first" in live.closed)
+    await _until(lambda: live.left("first"))
     assert sources[0].frames[-1] == (32, 20)
 
     # A full reconnect gives the same publication a new ID.
@@ -377,6 +384,34 @@ async def test_bridge_shares_only_while_connected(sources: list[_Source], live: 
         await bridge.show_share("http://browser.test/live/1")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sharing", [False, True])
+async def test_a_video_still_on_its_way_ends_with_the_call(
+    sources: list[_Source],
+    live: _LiveVideo,
+    sharing: bool,
+) -> None:
+    """A call that ends before a video's first picture does not leave it playing to nobody."""
+    bridge = RealtimeVoiceBridge(local_identity="@bot:example.org:BOTDEV", e2ee_enabled=False)
+    room = _room("TR_1")
+    room.disconnect = AsyncMock()
+    bridge._room = room
+    if sharing:
+        await bridge.show_share(live.video("earlier", (32, 20)))
+    start = asyncio.create_task(bridge.show_share(live.video("late")))
+    await _until(lambda: "/late" in live.opened)
+    share = bridge._share
+    assert share is not None
+    await bridge.aclose()
+
+    live.pictures["/late"].put((32, 20))
+    with pytest.raises(RuntimeError, match="ended"):
+        await start
+    assert share._playing is None
+    assert len(sources) == sharing
+    await _until(lambda: live.left("late"))
+
+
 def _call_config(source: str | None = "browser_live_view") -> Config:
     config = tools._config()
     config.calls = CallsConfig(screen_share_tool=source)
@@ -423,7 +458,7 @@ async def test_realtime_agent_shares_its_browser_until_the_call_closes(
     tooling = await _call_tooling(browser, _call_config(), tmp_path, monkeypatch, responder=False)
     offered = dict(zip(tools._tool_names(tooling.tools), tooling.tools, strict=True))
 
-    assert await offered["start_screen_share"]({"tab_id": "t1"}) == "The caller now sees it live."
+    assert await offered["start_screen_share"]({"tab_id": "t1"}) == _SHARED
     await _until(lambda: browser.authorizations > 2)
     assert browser.shown == [browser.tabs["t1"]]
     assert "browser_live_view" in browser.policy_calls

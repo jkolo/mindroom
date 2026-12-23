@@ -109,10 +109,11 @@ class CallShare:
                 await self._end()
                 return ToolOutcome(content=f"Nothing is shared: {error}", is_error=True)
             if self._closed:
+                await self._end()
                 return ToolOutcome(content="The call has ended.", is_error=True)
             if self._watch is None or self._watch.done():
                 self._watch = asyncio.create_task(self._end_when_unauthorized())
-        return "The caller now sees it live."
+        return "The caller now sees it live. Keep it open until they have seen enough, also after this task."
 
     async def _stop(self) -> str:
         async with self._lock:

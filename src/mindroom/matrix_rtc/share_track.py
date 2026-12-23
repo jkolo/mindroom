@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
     from livekit import rtc
 
@@ -30,7 +30,7 @@ _MAX_BITRATE = 3_000_000
 _MAX_FRAMERATE = 30.0
 
 
-def _frames(url: str) -> Iterator[rtc.VideoFrame]:
+def _frames(url: str) -> Generator[rtc.VideoFrame]:
     """Yield the pictures of the live Matroska or WebM video at ``url`` as they arrive, blocking in between."""
     import av  # noqa: PLC0415
     from livekit import rtc  # noqa: PLC0415
@@ -41,7 +41,7 @@ def _frames(url: str) -> Iterator[rtc.VideoFrame]:
             yield rtc.VideoFrame(frame.width, frame.height, rtc.VideoBufferType.I420, pixels)
 
 
-async def _next(frames: Iterator[rtc.VideoFrame]) -> rtc.VideoFrame | None:
+async def _next(frames: Generator[rtc.VideoFrame]) -> rtc.VideoFrame | None:
     """Return the next picture, or None at the end; reading and decoding stay off the loop that carries call audio."""
     return await asyncio.to_thread(lambda: next(frames, None))
 
@@ -54,6 +54,7 @@ class ShareTrack:
         self._source: rtc.VideoSource | None = None
         self._publication: rtc.LocalTrackPublication | None = None
         self._playing: asyncio.Task[None] | None = None
+        self._closed = False
         # Videos and stops apply in the order they came, so a stop always ends the share before it.
         self._lock = asyncio.Lock()
 
@@ -65,8 +66,15 @@ class ShareTrack:
             if frame is None:
                 msg = "The live video has already ended"
                 raise RuntimeError(msg)
-            self.close()
-            source = self._source or await self._publish(frame)
+            try:
+                self._require_open()
+                self._cancel()
+                source = self._source or await self._publish(frame)
+                self._require_open()
+            except BaseException:
+                # The error's traceback would keep the source running until garbage collection.
+                frames.close()
+                raise
             source.capture_frame(frame)
             self._playing = asyncio.create_task(self._play(frames, source))
 
@@ -86,7 +94,7 @@ class ShareTrack:
         self._source = source
         return source
 
-    async def _play(self, frames: Iterator[rtc.VideoFrame], source: rtc.VideoSource) -> None:
+    async def _play(self, frames: Generator[rtc.VideoFrame], source: rtc.VideoSource) -> None:
         """Send each picture as it arrives, and remove the track when the video ends or breaks off."""
         error_type = None
         try:
@@ -99,7 +107,16 @@ class ShareTrack:
             await self._unpublish()
 
     def close(self) -> None:
-        """Stop playing; a room that disconnects next removes the track itself."""
+        """Stop playing for good, including a video still on its way; the room that disconnects next drops the track."""
+        self._closed = True
+        self._cancel()
+
+    def _require_open(self) -> None:
+        if self._closed:
+            msg = "The call has ended"
+            raise RuntimeError(msg)
+
+    def _cancel(self) -> None:
         if self._playing is not None:
             self._playing.cancel()
             self._playing = None
@@ -107,7 +124,7 @@ class ShareTrack:
     async def stop(self) -> None:
         """Remove the published track, if any."""
         async with self._lock:
-            self.close()
+            self._cancel()
             await self._unpublish()
 
     async def _unpublish(self) -> None:
