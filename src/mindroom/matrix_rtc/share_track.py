@@ -37,8 +37,9 @@ def _frames(url: str) -> Generator[rtc.VideoFrame]:
 
     with av.open(url, format="matroska", options=_OPTIONS, timeout=(_OPEN_SECONDS, _SILENCE_SECONDS)) as video:
         for frame in video.decode(video=0):
-            pixels = frame.to_ndarray(format="yuv420p").tobytes()
-            yield rtc.VideoFrame(frame.width, frame.height, rtc.VideoBufferType.I420, pixels)
+            # I420 halves both sides for color, so a window with an odd side loses one row or column of pixels.
+            even = frame.reformat(frame.width & ~1, frame.height & ~1, "yuv420p")
+            yield rtc.VideoFrame(even.width, even.height, rtc.VideoBufferType.I420, even.to_ndarray().tobytes())
 
 
 async def _next(frames: Generator[rtc.VideoFrame]) -> rtc.VideoFrame | None:
