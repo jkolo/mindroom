@@ -1170,6 +1170,8 @@ class RealtimeVoiceBridge(VoiceSession):
 
     async def aclose(self) -> None:
         """Tear down the agent session and leave the SFU."""
+        if self._share is not None:
+            self._share.close()
         for timer in self._inbound_key_timers.values():
             timer.cancel()
         self._inbound_key_timers.clear()
@@ -1187,8 +1189,6 @@ class RealtimeVoiceBridge(VoiceSession):
                 if audio_input is not None:
                     await audio_input.aclose()
             finally:
-                if self._share is not None:
-                    self._share.close()
                 if room is not None:
                     await room.disconnect()
 

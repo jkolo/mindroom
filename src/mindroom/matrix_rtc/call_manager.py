@@ -222,7 +222,6 @@ _LIVE_VOICE_TEMPLATE = (
     "When the caller asks you to speak faster, slower, or at a specific speed, adjust your pace immediately "
     "and delegate the speed change so it persists."
 )
-_LIVE_VOICE_INSTRUCTIONS = _LIVE_VOICE_TEMPLATE.format(view=_LIVE_STILL_VIEW)
 _LIVE_INSTRUCTION_TOKEN_LIMIT = 16_000
 _LIVE_MIN_BRIEF_TOKENS = 300
 _LIVE_OVERSIZED_INSTRUCTIONS = (

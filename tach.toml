@@ -9776,9 +9776,9 @@ visibility = ["mindroom.matrix_rtc.voice_agent"]
 path = "mindroom.matrix_rtc.share_tools"
 depends_on = [
     "mindroom.background_tasks",
-    "mindroom.logging_config",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.invocation",
+    "mindroom.tool_system.output_files",
     "mindroom.tool_system.tool_function",
 ]
 visibility = ["mindroom.matrix_rtc.call_tools"]
@@ -11636,7 +11636,6 @@ path = "mindroom.tool_system.skills"
 depends_on = [
     "mindroom.path_confinement",
     "mindroom.tool_system.output_files",
-    "mindroom.tool_system.tool_function",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.skill_usage",
     "mindroom.background_tasks",

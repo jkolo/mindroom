@@ -27,9 +27,9 @@ from mindroom.tool_system.output_files import (
     prepare_tool_output_file,
     publish_output_stream,
     with_optional_output_path,
+    without_output_path,
 )
 from mindroom.tool_system.skill_usage import record_skill_use
-from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -154,11 +154,7 @@ class SkillsToolkit(Toolkit):
         if (policy := self._output_file_policy) is not None:
             parameters = with_optional_output_path(function.parameters, tools_use_workdir=policy.tools_use_workdir)
             return replace(function, parameters=parameters, strict=False)
-        parameters = dict(function.parameters)
-        parameters["properties"] = {
-            name: schema for name, schema in parameters["properties"].items() if name != OUTPUT_PATH_ARGUMENT
-        }
-        return replace(function, parameters=parameters, offer_output_path=False)
+        return replace(function, parameters=without_output_path(function.parameters), offer_output_path=False)
 
     def workspace_directory(self, name: str) -> str | None:
         """Return the workspace directory name of a loaded workspace skill, if any."""

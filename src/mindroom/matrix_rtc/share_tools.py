@@ -13,20 +13,13 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.logging_config import get_logger
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.invocation import run_tool_call
-from mindroom.tool_system.tool_function import (
-    OUTPUT_PATH_ARGUMENT,
-    AdaptedToolkit,
-    ToolFunction,
-    ToolOutcome,
-    ToolValue,
-)
+from mindroom.tool_system.output_files import without_output_path
+from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolOutcome, ToolValue
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Mapping, Sequence
-    from contextlib import AbstractAsyncContextManager
+    from collections.abc import Callable, Coroutine, Sequence
 
     from mindroom.tool_system.invocation import ToolCallContext, ToolMiddleware
 
@@ -36,10 +29,6 @@ START_SCREEN_SHARE = "start_screen_share"
 
 #: Plays the live video at one address in the call, or ends the share for None.
 type ShowVideo = Callable[[str | None], Coroutine[Any, Any, None]]
-
-logger = get_logger(__name__)
-
-_AUTHORIZE_SECONDS = 1.0
 
 
 class _NoVideoError(Exception):
@@ -51,10 +40,7 @@ class CallShare:
     """The one video an agent shares in a call, until it stops it, the video ends or the call does."""
 
     show: ShowVideo
-    authorize_operation: Callable[[], AbstractAsyncContextManager[bool]]
-    _watch: asyncio.Task[None] | None = field(default=None, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
-    _closed: bool = field(default=False, init=False)
 
     def toolkit(self, source: ToolFunction, policy: Sequence[ToolMiddleware]) -> AdaptedToolkit:
         """Build the call-only tools that share the video ``source`` starts under the agent's tool ``policy``."""
@@ -72,7 +58,7 @@ class CallShare:
                         "Use it when the caller wants to see or follow what you do there. It stays live while "
                         "you work, replaces an earlier share, and ends when its source closes or the call ends."
                     ),
-                    parameters=_without_output_path(source.parameters),
+                    parameters=without_output_path(source.parameters),
                     offer_background_after=False,
                     offer_output_path=False,
                     entrypoint=start,
@@ -108,11 +94,6 @@ class CallShare:
             except Exception as error:
                 await self._end()
                 return ToolOutcome(content=f"Nothing is shared: {error}", is_error=True)
-            if self._closed:
-                await self._end()
-                return ToolOutcome(content="The call has ended.", is_error=True)
-            if self._watch is None or self._watch.done():
-                self._watch = asyncio.create_task(self._end_when_unauthorized())
         return "The caller now sees it live. Keep it open until they have seen enough, also after this task."
 
     async def _stop(self) -> str:
@@ -120,44 +101,10 @@ class CallShare:
             await self._end()
         return "The caller does not see your screen."
 
-    async def close(self) -> None:
-        """Stop watching once the call ends; leaving the call removes the share itself."""
-        self._closed = True
-        await self._cancel_watch()
-
     async def _end(self) -> None:
-        await self._cancel_watch()
-        await self._hide()
-
-    async def _cancel_watch(self) -> None:
-        watch, self._watch = self._watch, None
-        if watch is not None:
-            watch.cancel()
-            await asyncio.gather(watch, return_exceptions=True)
-
-    async def _hide(self) -> None:
         # A bridge that is already gone took the share with it.
         with suppress(Exception):
             await self.show(None)
-
-    async def _end_when_unauthorized(self) -> None:
-        """End the share once the caller may no longer use the agent."""
-        authorized = True
-        while authorized:
-            await asyncio.sleep(_AUTHORIZE_SECONDS)
-            # The authorization fence holds up config reloads, so it is only passed and never held while video plays.
-            async with self.authorize_operation() as authorized:
-                pass
-        logger.info("call_share_ended", reason="unauthorized")
-        await self._hide()
-
-
-def _without_output_path(parameters: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a tool's parameters less the reserved one that saves its result to a file instead of returning it."""
-    properties = {
-        name: schema for name, schema in parameters.get("properties", {}).items() if name != OUTPUT_PATH_ARGUMENT
-    }
-    return {**parameters, "properties": properties}
 
 
 async def _stream_url(

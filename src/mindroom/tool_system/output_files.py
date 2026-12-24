@@ -63,6 +63,7 @@ __all__ = [
     "validate_output_path_syntax",
     "with_optional_output_path",
     "with_output_files",
+    "without_output_path",
     "write_bytes_to_output_path",
 ]
 
@@ -306,6 +307,12 @@ def with_optional_output_path(parameters: Mapping[str, Any], *, tools_use_workdi
         [name for name in required if name != OUTPUT_PATH_ARGUMENT] if isinstance(required, list) else []
     )
     return finished
+
+
+def without_output_path(parameters: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``parameters`` without MindRoom's reserved output-path argument."""
+    properties = parameters.get("properties") or {}
+    return {**parameters, "properties": {k: v for k, v in properties.items() if k != OUTPUT_PATH_ARGUMENT}}
 
 
 def _path_has_environment_expansion(raw_path: str) -> bool:

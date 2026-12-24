@@ -84,7 +84,8 @@ from mindroom.matrix_rtc.call_backends import (
     resolve_voice_backend,
 )
 from mindroom.matrix_rtc.call_manager import (
-    _LIVE_VOICE_INSTRUCTIONS,
+    _LIVE_STILL_VIEW,
+    _LIVE_VOICE_TEMPLATE,
     _MAX_PENDING_KEYS_PER_ROOM,
     _PENDING_KEY_TTL_MS,
     _VOICE_STYLE_ADDENDUM,
@@ -198,7 +199,6 @@ class FakeBridge:
         self.frame_keys: list[tuple[str, bytes, int]] = []
         self.agent_options: CallVoiceAgentOptions | None = None
         self.speaking_rates: list[float] = []
-        self.shared: list[bytes | None] = []
         self.closed = False
         self.close_count = 0
         self.roster_vacated = False
@@ -229,8 +229,7 @@ class FakeBridge:
         self.speaking_rates.append(rate)
 
     async def show_share(self, url: str | None) -> None:
-        """Record a shared video."""
-        self.shared.append(url)
+        """Accept a shared video."""
 
     async def aclose(self) -> None:
         """Record the close."""
@@ -4485,7 +4484,7 @@ async def test_live_call_instructions_and_delegate_include_origin_brief(
     if native_video:
         assert "For paired window control only" in live_instructions
     else:
-        assert live_instructions.endswith(_LIVE_VOICE_INSTRUCTIONS)
+        assert live_instructions.endswith(_LIVE_VOICE_TEMPLATE.format(view=_LIVE_STILL_VIEW))
     assert "Book the 9am train" in tooling_kwargs["origin_brief"](fake_token_counter())
     assert 'thread_id "$root"' in str(tooling_kwargs["handoff_note"])
     await manager.shutdown()
@@ -4523,7 +4522,7 @@ def test_live_instructions_include_origin_brief_within_limit() -> None:
 
     assert text.startswith("You are Helper.\n\n")
     assert "Book the 9am train" in text
-    assert text.endswith(_LIVE_VOICE_INSTRUCTIONS)
+    assert text.endswith(_LIVE_VOICE_TEMPLATE.format(view=_LIVE_STILL_VIEW))
     assert _voice_tokens(text) <= 16_000
 
     # A large prompt makes the remaining instruction budget, not the brief cap, the binding limit.
@@ -4549,7 +4548,7 @@ def test_live_instructions_include_origin_brief_within_limit() -> None:
     assert _voice_tokens(text) <= 16_000
     assert "Note 1999:" in text
     assert "earlier messages omitted" in text
-    assert text.endswith(_LIVE_VOICE_INSTRUCTIONS)
+    assert text.endswith(_LIVE_VOICE_TEMPLATE.format(view=_LIVE_STILL_VIEW))
 
     # A prompt that leaves no room for a useful brief keeps today's output exactly.
     full_prompt = "Caller-scoped background context. " * 2_640

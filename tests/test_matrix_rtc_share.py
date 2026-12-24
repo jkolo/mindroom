@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import queue
 import threading
-from contextlib import asynccontextmanager, suppress
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -17,7 +17,7 @@ import pytest
 from mindroom.agents import create_agent
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.calls import CallsConfig
-from mindroom.matrix_rtc import call_tools, share_tools
+from mindroom.matrix_rtc import call_tools
 from mindroom.matrix_rtc.call_tools import build_call_tools
 from mindroom.matrix_rtc.share_tools import CallShare
 from mindroom.matrix_rtc.share_track import ShareTrack
@@ -30,7 +30,7 @@ from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
@@ -60,8 +60,6 @@ class _Browser:
         self.tabs = {"t1": "http://browser.test/live/1", "t2": "http://browser.test/live/2"}
         self.shown: list[str | None] = []
         self.show_error: Exception | None = None
-        self.authorized = True
-        self.authorizations = 0
         self.policy_calls: list[str] = []
         self.source = ToolFunction(
             name="browser_live_view",
@@ -69,7 +67,7 @@ class _Browser:
             parameters=_TAB_SCHEMA,
             entrypoint=self.live_view,
         )
-        self.share = CallShare(self.show, self.authorize)
+        self.share = CallShare(self.show)
         self.start, self.stop = self.share.toolkit(self.source, (self.policy,)).functions
 
     async def live_view(self, tab_id: str) -> ToolValue:
@@ -82,11 +80,6 @@ class _Browser:
             raise self.show_error
         self.shown.append(url)
 
-    @asynccontextmanager
-    async def authorize(self) -> AsyncIterator[bool]:
-        self.authorizations += 1
-        yield self.authorized
-
     async def policy(self, call: ToolCall, call_next: ToolNext) -> object:
         self.policy_calls.append(call.function.name)
         return await call_next(call.arguments)
@@ -98,9 +91,8 @@ class _Browser:
 
 
 @pytest.fixture
-def browser(monkeypatch: pytest.MonkeyPatch) -> _Browser:
-    """Return a browser whose shares check the caller's authorization without waiting."""
-    monkeypatch.setattr(share_tools, "_AUTHORIZE_SECONDS", 0)
+def browser() -> _Browser:
+    """Return a browser with two tabs."""
     return _Browser()
 
 
@@ -114,9 +106,6 @@ async def test_share_plays_the_tabs_video_until_the_agent_stops_it(browser: _Bro
 
     assert await browser.call(browser.stop) == (True, "The caller does not see your screen.")
     assert browser.shown[2:] == [None]
-    checks = browser.authorizations
-    await asyncio.sleep(0.01)
-    assert browser.authorizations == checks
 
 
 @pytest.mark.asyncio
@@ -145,28 +134,6 @@ async def test_only_a_web_address_counts_as_a_live_video(browser: _Browser, answ
     start = browser.share.toolkit(source, ()).functions[0]
     assert await browser.call(start) == (False, "Nothing is shared: read_page returned no live video.")
     assert browser.shown == [None]
-
-
-@pytest.mark.asyncio
-async def test_share_ends_when_the_caller_loses_authorization(browser: _Browser) -> None:
-    """The video is taken down once the caller may no longer use the agent."""
-    await browser.call(browser.start, tab_id="t1")
-    await _until(lambda: browser.authorizations > 2)
-    assert browser.shown == [browser.tabs["t1"]]
-    browser.authorized = False
-    await _until(lambda: browser.shown[-1] is None)
-
-
-@pytest.mark.asyncio
-async def test_a_call_that_ends_leaves_no_watch_behind(browser: _Browser) -> None:
-    """Closing stops the authorization checks, and a start that was still running leaves neither them nor a video."""
-    await browser.call(browser.start, tab_id="t1")
-    await browser.share.close()
-    checks = browser.authorizations
-    assert await browser.call(browser.start, tab_id="t1") == (False, "The call has ended.")
-    assert browser.shown == [browser.tabs["t1"], browser.tabs["t1"], None]
-    await asyncio.sleep(0.01)
-    assert browser.authorizations == checks
 
 
 @pytest.mark.asyncio
@@ -337,6 +304,13 @@ async def test_share_track_plays_a_video_as_one_screen_share(sources: list[_Sour
 
 
 @pytest.mark.asyncio
+async def test_a_window_of_any_size_can_be_shared(sources: list[_Source], live: _LiveVideo) -> None:
+    """A side with an odd number of pixels loses one, since the call's video format has only even sides."""
+    await ShareTrack(_room("TR_1")).show(live.video("window", (65, 41)))
+    assert sources[0].frames[0] == (64, 40)
+
+
+@pytest.mark.asyncio
 async def test_share_track_goes_with_its_video(sources: list[_Source], live: _LiveVideo) -> None:
     """A closed tab ends its video, which removes the track; the next video publishes a new one."""
     room = _room("TR_1", "TR_2")
@@ -442,31 +416,27 @@ async def _call_tooling(
         tool_support=tools._tool_support(config, paths),  # type: ignore[arg-type]
         room_id="!room:example.org",
         requester_id=tools.REQUESTER,
-        authorize_operation=browser.authorize,
+        authorize_operation=tools._authorized_call_operation,
         enable_responder=responder,
         show_share=browser.show if in_matrix_call else None,
     )
 
 
 @pytest.mark.asyncio
-async def test_realtime_agent_shares_its_browser_until_the_call_closes(
+async def test_realtime_agent_shares_its_browser(
     browser: _Browser,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The speech model gets both tools, and closing the call's tools ends the authorization checks."""
+    """The speech model gets both tools and shares under the agent's own tool policy."""
     tooling = await _call_tooling(browser, _call_config(), tmp_path, monkeypatch, responder=False)
     offered = dict(zip(tools._tool_names(tooling.tools), tooling.tools, strict=True))
 
     assert await offered["start_screen_share"]({"tab_id": "t1"}) == _SHARED
-    await _until(lambda: browser.authorizations > 2)
     assert browser.shown == [browser.tabs["t1"]]
     assert "browser_live_view" in browser.policy_calls
     assert tooling.close is not None
     await tooling.close()
-    checks = browser.authorizations
-    await asyncio.sleep(0.01)
-    assert browser.authorizations == checks
 
 
 @pytest.mark.asyncio
@@ -503,7 +473,7 @@ async def test_delegated_share_outlives_the_turn_that_started_it(
         tool_support=tools._tool_support(config, paths),  # type: ignore[arg-type]
         room_id="!room:example.org",
         requester_id=tools.REQUESTER,
-        authorize_operation=browser.authorize,
+        authorize_operation=tools._authorized_call_operation,
         enable_responder=True,
         reconcile_spoken_response=False,
         show_share=browser.show,
@@ -518,8 +488,6 @@ async def test_delegated_share_outlives_the_turn_that_started_it(
 
     reply = await tooling.responder("Show me your browser", None)
     assert reply.text == "You can see my browser now."
-    checks = browser.authorizations
-    await _until(lambda: browser.authorizations > checks + 2)
     assert browser.shown == [browser.tabs["t1"]]
 
     await tooling.responder("Stop sharing", None)

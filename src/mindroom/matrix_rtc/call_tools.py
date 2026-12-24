@@ -718,7 +718,7 @@ async def build_call_tools(
         speaking_rate_bounds,
         initial_speaking_rate,
     )
-    share = CallShare(show_share, authorize_operation) if show_share is not None else None
+    share = CallShare(show_share) if show_share is not None else None
     if enable_responder:
         voice_enrichment_items: tuple[EnrichmentItem, ...] = ()
         if voice_instructions:
@@ -773,7 +773,7 @@ async def build_call_tools(
             execution_identity=execution_identity,
             responder=responder,
             finalize_spoken_response=response_tracker.finalize if reconcile_spoken_response else None,
-            close=functools.partial(_close_call, share, response_tracker.wait_for_settlements),
+            close=response_tracker.wait_for_settlements,
             get_system_prompt=agent_cache.get_system_prompt,
             screen_available=lambda: (
                 agent_cache.build[0].spec.model.capabilities.live_screen
@@ -870,18 +870,9 @@ async def build_call_tools(
         tools=tuple(tools),
         instructions=_call_instructions(build, room_enrichment),
         execution_identity=execution_identity,
-        close=functools.partial(_close_call, share, connections.close),
+        close=connections.close,
         matrix_message_available=_matrix_message_available_during_call(build),
     )
-
-
-async def _close_call(share: CallShare | None, close_rest: Callable[[], Awaitable[None]]) -> None:
-    """Stop refreshing a share, then close what the call's tools hold."""
-    try:
-        if share is not None:
-            await share.close()
-    finally:
-        await close_rest()
 
 
 @dataclass
