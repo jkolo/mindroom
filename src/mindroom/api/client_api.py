@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute, iter_route_contexts
 from starlette.datastructures import MutableHeaders
+from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mindroom.api.agent_activity import router as agent_activity_router
@@ -22,14 +23,18 @@ from mindroom.api.dictation import router as dictation_router
 from mindroom.api.github_requests import client_router as github_client_router
 from mindroom.api.personal_status import router as personal_status_router
 from mindroom.api.plugin_routes import mount_plugin_routes
+from mindroom.api.recall import router as recall_router
 from mindroom.api.reminders import router as reminders_router
 from mindroom.api.request_body_limit import RequestBodyLimitMiddleware
 from mindroom.api.room_triggers import client_router as client_triggers_router
 from mindroom.api.room_triggers import router as room_triggers_router
+from mindroom.api.secret_requests import require_olm_secret_answer
+from mindroom.api.secret_requests import router as secret_requests_router
 from mindroom.api.workspace_files import DIRECT_HTTP_ONLY_ENDPOINTS
 from mindroom.api.workspace_files import router as workspace_files_router
 from mindroom.call_transcripts.routes import router as call_transcripts_router
 from mindroom.http_validation import validation_error_response
+from mindroom.matrix.http_asgi import is_secret_answer_path
 from mindroom.plugin_http import (
     require_client_user,
     require_platform_administrator,
@@ -157,11 +162,20 @@ def _include_http_only_routes(target_app: FastAPI, router: APIRouter) -> None:
 
 def install_client_api_routes(target_app: FastAPI, *, include_websockets: bool) -> None:
     """Install the built-in routers, omitting WebSockets and direct-only routes from the Matrix view."""
+    if include_websockets:
+        target_app.include_router(recall_router)  # Recall is not a Matrix HTTP route.
     for router in CLIENT_API_ROUTERS:
         if include_websockets:
             target_app.include_router(router)
         else:
             _include_http_only_routes(target_app, router)
+
+
+async def _client_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    if request.method == "POST" and is_secret_answer_path(request.scope["path"]):
+        # Validation locations or messages can contain submitted field names, not only values.
+        return JSONResponse(status_code=422, content={"detail": "Invalid secret answer."})
+    return await validation_error_response(request, exc)
 
 
 def create_client_api_app(main_app: FastAPI) -> FastAPI:
@@ -171,12 +185,13 @@ def create_client_api_app(main_app: FastAPI) -> FastAPI:
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
-        exception_handlers={RequestValidationError: validation_error_response},
+        exception_handlers={RequestValidationError: _client_validation_error},
     )
     share_app_state(main_app, client_app)
     client_app.add_middleware(RequestBodyLimitMiddleware, knowledge_uploads=False)
     client_app.add_middleware(_ClientNoStoreHeaderMiddleware)
     install_client_api_routes(client_app, include_websockets=False)
     client_app.include_router(github_client_router)
+    client_app.include_router(secret_requests_router, dependencies=[Depends(require_olm_secret_answer)])
     mount_plugin_routes(client_app, http_route_filter=_allows_matrix_http)
     return client_app

@@ -135,12 +135,15 @@ class ResponseRequest:
     recovered_model_calls: int = 0
     participating_agent_names: tuple[str, ...] = ()
     transient_enrichment_items: tuple[EnrichmentItem, ...] = ()
+    member_enrichment_items: tuple[EnrichmentItem, ...] = ()
     system_enrichment_items: tuple[EnrichmentItem, ...] = ()
     requires_model_history_refresh: bool = False
     scheduled_history_budget: ScheduledHistoryBudget | None = None
     history_boundary_event_id: str | None = None
     # The person's messages a route names, which the prompt holds: the thread's copy of each is no history beside it.
     prompt_source_event_ids: tuple[str, ...] = ()
+    # The locked refresh verified the route names only ordinary messages from the requester.
+    routed_requester_reply: bool = False
     scheduled_model: str | None = None
     # Audit attribution for a silent wake or an eligible visible automation's no-report answer.
     silent_schedule: dict[str, str] | None = None

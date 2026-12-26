@@ -25,6 +25,7 @@ from mindroom.custom_tools.matrix_user_reads import (
     search_messages,
 )
 from mindroom.custom_tools.matrix_user_writes import MatrixUserWrite, write_as_person
+from mindroom.matrix.owner_devices import get_owner_devices
 from mindroom.matrix.user_masquerade import create_user_masquerade_client, user_appservice_token
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -123,12 +124,25 @@ class MatrixUserTools(Toolkit):
     async def _as_owner(self, action: str, run: _Run) -> str:
         """Return ``run``'s result, given the call's owner and a client that acts as them, created for it and closed after.
 
-        A refusal, a missing token, and a failed request are the error payload, which never holds the token or a URL.
+        A refusal, a missing token, and a failed request become ordinary tool errors.
         """
         try:
             actor = self._actor()
         except MatrixUserRefused as refused:
             return self._payload("error", action=action, message=str(refused))
+        try:
+            devices = get_owner_devices(self._runtime_paths)
+            # The gateway can still use the HTTP-only reads, but has no conversation to lend a device to.
+            if devices is not None and get_tool_runtime_context() is not None:
+                async with devices.client(actor.agent_name, actor.person_user_id) as client:
+                    if client is not None:
+                        return self._payload("ok", action=action, **await run(client, actor))
+            return await self._masquerade(action, run, actor)
+        except REQUEST_FAILURES as failed:
+            return self._payload("error", action=action, message=request_failure(failed))
+
+    async def _masquerade(self, action: str, run: _Run, actor: MatrixUserActor) -> str:
+        """Use the HTTP-only client when the agent has no active owner device."""
         try:
             token = user_appservice_token(self._runtime_paths)
         except ValueError as misconfigured:
@@ -144,8 +158,6 @@ class MatrixUserTools(Toolkit):
         )
         try:
             fields = await run(client, actor)
-        except REQUEST_FAILURES as failed:
-            return self._payload("error", action=action, message=request_failure(failed))
         finally:
             await client.close()
         return self._payload("ok", action=action, **fields)
@@ -185,13 +197,12 @@ class MatrixUserTools(Toolkit):
 
         The arguments have no ``_read_problem``.
         """
-        if action == "rooms":
-            return await read_rooms(client, query=query, limit=limit)
         if action == "people":
             return await read_people(client, str(query), limit=limit)
-        # rooms and people take no room, so a stray room_id of theirs is not looked up; search may have none.
         if room_id is not None:
             room_id = await room_named(client, room_id, self._runtime_paths)
+        if action == "rooms":
+            return await read_rooms(client, query=query, limit=limit, room_id=room_id, page_token=page_token)
         if action == "room":
             return await read_room(client, str(room_id), limit=limit)
         if action == "messages":
@@ -234,7 +245,9 @@ class MatrixUserTools(Toolkit):
         """Read Matrix as your owner: their own rooms and DMs, including those you are not in.
 
         Actions (room_id: ID, #alias, or configured room name):
-        - rooms: Their rooms and invitations, unread first (limit: default 20). query keeps rooms whose name contains it.
+        - rooms: Their rooms, invitations and spaces with direct parents, unread first (limit: default 20).
+          query matches room or space names. With room_id: that space's rooms, even unjoined; page_token continues, and
+          query matches names on that page.
         - messages: room_id's newest messages (limit: default 30); page_token continues into older ones.
           With thread_id: that thread's root and newest replies. With event_id: that message and those around it.
         - search: Messages containing query, in all their rooms or in room_id; page_token continues.
@@ -281,7 +294,7 @@ class MatrixUserTools(Toolkit):
         - react: emoji on event_id in room_id.
         - edit: Replace your owner's message event_id in room_id with message.
         - redact: Remove your owner's message or reaction event_id in room_id; message is the reason.
-        - join, leave: room_id. invite: user_id into room_id.
+        - join, leave: room_id. invite: user_id into room_id (no keys to share encrypted history).
         - create_room: A private room called name; invite people with invite.
         - mark_read: Mark room_id read for your owner, up to event_id or its newest message.
         """
