@@ -43,7 +43,10 @@ from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.member_display_names import room_member_display_names
-from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
+from mindroom.matrix.thread_diagnostics import (
+    THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC,
+    is_thread_history_degraded,
+)
 from mindroom.matrix.thread_forks import fork_parent_thread_id, fork_reference
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix_content_keys import (
@@ -200,7 +203,14 @@ def _split_opening_prompt_summary_inputs(
     history = context.thread_history
     if (
         is_thread_history_degraded(history)
-        or (isinstance(history, ThreadHistoryResult) and not history.is_full_history)
+        or (
+            isinstance(history, ThreadHistoryResult)
+            and (
+                not history.is_full_history
+                # A post-gap thread walk cannot certify that cached opening text still exists.
+                or history.diagnostics.get(THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC) is True
+            )
+        )
         or fork_parent_thread_id(history, thread_id) is not None
     ):
         return None
@@ -1070,7 +1080,6 @@ class TurnDispatcher:
             ),
             name=f"inbox_response:{turn.event.event_id}",
             room_id=turn.room.room_id,
-            recovery_proof_ready=lambda: self.deps.turn_store.response_recovery_ready(handled_turn),
             # The claim moves to the response task, which releases it when it ends. If this dispatch is
             # cancelled while waiting for the lifecycle lock, it must not reopen the source meanwhile.
             claim=claim,
