@@ -928,7 +928,7 @@ async def _run_call_agent(
                 active_model_name=active_model_name,
                 reconcile_spoken_response=reconcile_spoken_response,
             )
-        return replace(response, superseded=notice.ended_for_follow_up)
+        return replace(response, superseded=notice.follow_up_sources is not None)
 
 
 async def _bind_call_desktop(
